@@ -1,0 +1,39 @@
+/* Rows folded behind a head row. */
+[data-wf-hidden] {
+  display: none !important;
+}
+
+/* Collapsed head: hide bb's row content, show only our label. */
+[data-wf-head="collapsed"] > * {
+  display: none !important;
+}
+
+[data-wf-head]::before {
+  content: "▸  " attr(data-wf-label);
+  display: block;
+  cursor: pointer;
+  user-select: none;
+  font-size: 14px;
+  line-height: 1.6;
+  opacity: 0.55;
+  transition: opacity 120ms ease;
+}
+
+[data-wf-head="expanded"]::before {
+  content: "▾  " attr(data-wf-label);
+  margin-bottom: 4px;
+}
+
+[data-wf-head]:hover::before,
+[data-wf-head]:focus-visible::before {
+  opacity: 0.9;
+}
+
+[data-wf-head]:focus-visible {
+  outline: none;
+}
+
+[data-wf-head]:focus-visible::before {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
