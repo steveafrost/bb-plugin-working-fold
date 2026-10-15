@@ -1,6 +1,19 @@
-/* Rows folded behind a head row. */
-[data-wf-hidden] {
+/* Rows folded behind a head row. bb's virtualizer ignores 0px measurements
+   (it falls back to the cached height, leaving a blank gap), so collapse to a
+   tiny non-zero height instead of display:none. */
+[data-wf-hidden]:not([style*="position: absolute"]) {
   display: none !important;
+}
+
+[data-wf-hidden] {
+  height: 0.02px !important; /* >= Chrome's 1/64px layout unit */
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  overflow: hidden !important;
+  visibility: hidden !important;
+  contain: strict;
 }
 
 /* Collapsed head: hide bb's row content, show only our label. */

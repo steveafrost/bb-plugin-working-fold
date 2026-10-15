@@ -102,6 +102,62 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     }
     for (const el of marked) if (!next.has(el)) clear(el);
     marked = next;
+    compensateVirtualGaps();
+  };
+
+  // bb virtualizes long timelines: rows are position:absolute at measured
+  // offsets with a fixed gap after each. Hidden rows shrink to ~0px, but each
+  // still contributes its gap, so shift the rows below a fold up by the
+  // leftover space and shrink the container to match.
+  const shifted = new Set<HTMLElement>();
+  const containers = new Set<HTMLElement>();
+  const setIfChanged = (el: HTMLElement, prop: "translate" | "marginBottom", value: string) => {
+    if (el.style[prop] !== value) el.style[prop] = value;
+  };
+  const compensateVirtualGaps = () => {
+    const nextShifted = new Set<HTMLElement>();
+    const nextContainers = new Set<HTMLElement>();
+    for (const items of document.querySelectorAll<HTMLElement>("[data-timeline-items]")) {
+      const rows = [...items.children].filter(
+        (el): el is HTMLElement => el instanceof HTMLElement && el.style.position === "absolute",
+      );
+      if (rows.length === 0) continue;
+      rows.sort((a, b) => parseFloat(a.style.top) - parseFloat(b.style.top));
+      const visible = rows.filter((r) => !r.hasAttribute(HIDDEN));
+      let gap = 8;
+      for (let i = 1; i < visible.length; i++) {
+        const prev = visible[i - 1]!;
+        const cur = visible[i]!;
+        const d = parseFloat(cur.style.top) - parseFloat(prev.style.top) - prev.getBoundingClientRect().height;
+        if (d >= 0 && d < 64) {
+          gap = d;
+          break;
+        }
+      }
+      let shift = 0;
+      for (let i = 0; i < visible.length; i++) {
+        const row = visible[i]!;
+        const prev = visible[i - 1];
+        if (prev?.hasAttribute(HEAD)) {
+          const expected = parseFloat(prev.style.top) + prev.getBoundingClientRect().height + gap;
+          shift += Math.max(0, parseFloat(row.style.top) - expected);
+        }
+        if (shift > 0) {
+          setIfChanged(row, "translate", `0 ${-shift}px`);
+          nextShifted.add(row);
+        }
+      }
+      if (shift > 0) {
+        setIfChanged(items, "marginBottom", `${-shift}px`);
+        nextContainers.add(items);
+      }
+    }
+    for (const el of shifted) if (!nextShifted.has(el)) el.style.translate = "";
+    for (const el of containers) if (!nextContainers.has(el)) el.style.marginBottom = "";
+    shifted.clear();
+    for (const el of nextShifted) shifted.add(el);
+    containers.clear();
+    for (const el of nextContainers) containers.add(el);
   };
 
   const schedule = () => {
@@ -135,7 +191,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["data-timeline-row-id"],
+    attributeFilter: ["data-timeline-row-id", "style"],
   });
   document.addEventListener("click", onClick, { capture: true, signal });
   document.addEventListener("keydown", onKeyDown, { capture: true, signal });
@@ -148,5 +204,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     document.removeEventListener("keydown", onKeyDown, { capture: true });
     for (const el of marked) clear(el);
     marked.clear();
+    for (const el of shifted) el.style.translate = "";
+    for (const el of containers) el.style.marginBottom = "";
   };
 }
