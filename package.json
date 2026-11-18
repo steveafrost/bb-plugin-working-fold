@@ -23,5 +23,5 @@
     "zod": "^4.6.1"
   },
   "license": "MIT",
-  "scripts": { "build": "bb plugin build", "typecheck": "tsc --noEmit" }
+  "scripts": { "build": "bb plugin build", "typecheck": "tsc --noEmit", "test": "node --test fold.test.ts" }
 }

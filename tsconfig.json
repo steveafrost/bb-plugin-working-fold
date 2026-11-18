@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
     "strict": true, "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler",
-    "jsx": "react-jsx", "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": ["node"], "noEmit": true, "skipLibCheck": true
+    "jsx": "react-jsx", "lib": ["ES2022", "DOM", "DOM.Iterable"], "types": ["node"], "noEmit": true, "allowImportingTsExtensions": true, "skipLibCheck": true
   },
-  "include": ["server.ts", "app.tsx", "fold.ts"]
+  "include": ["server.ts", "app.tsx", "fold.ts", "fold.test.ts"]
 }

@@ -7,10 +7,21 @@
 // and ungrouped single activities look like `<thread>:tool:<item>`,
 // `<thread>:command:<item>`, etc. Messages, user prompts, errors and finished
 // turns use other id shapes and break a run.
+//
+// Rows sit either directly in the row list or in its `[data-timeline-items]`
+// child. Since bb 0.50 a long timeline is windowed in normal flow: that
+// container carries `data-timeline-virtual-spacer`, only some rows are mounted,
+// and `[data-timeline-window-spacer]` elements stand in for the rest. bb keeps
+// its own height for every row there, so hiding rows leaves its scroll model
+// wrong and neighbours in the DOM are not neighbours in the timeline. Such
+// lists are left unfolded. Any other non-row child (a spacer, the unread
+// divider) ends a run.
 
 const ROW_LIST = '[data-timeline-row-list="top-level"]';
-const TOP_LEVEL_ROWS =
-  ":scope > [data-timeline-row-id], :scope > [data-timeline-items] > [data-timeline-row-id]";
+const ROW_ID = "data-timeline-row-id";
+const ITEMS = "data-timeline-items";
+const WINDOWED = "data-timeline-virtual-spacer";
+const WINDOW_SPACER = "data-timeline-window-spacer";
 const WORK_SUMMARY = /^[^:]+:[^:]+:work-summary:/;
 const SINGLE_ACTIVITY =
   /^[^:]+:(?:tool|command|file-read|search|file-change|web-search|web-fetch|extension|plan-steps|image-view|op:reasoning):/;
@@ -33,18 +44,38 @@ function isActivityRow(row: HTMLElement): boolean {
   return WORK_SUMMARY.test(id) || SINGLE_ACTIVITY.test(id);
 }
 
+function isRow(el: Element): el is HTMLElement {
+  return el instanceof HTMLElement && el.hasAttribute(ROW_ID);
+}
+
+/** A windowed container whose rows are in normal flow (bb 0.50 and later). */
+function isFlowWindowed(container: Element): boolean {
+  if (!container.hasAttribute(WINDOWED)) return false;
+  for (const child of container.children) {
+    if (child.hasAttribute(WINDOW_SPACER)) return true;
+    // bb before 0.50 positioned windowed rows absolutely; that layout is
+    // handled by compensateVirtualGaps below.
+    if (isRow(child) && child.style.position !== "absolute") return true;
+  }
+  return false;
+}
+
 function collectRuns(list: Element): HTMLElement[][] {
   const runs: HTMLElement[][] = [];
-  let current: HTMLElement[] = [];
-  for (const row of list.querySelectorAll<HTMLElement>(TOP_LEVEL_ROWS)) {
-    if (isActivityRow(row)) {
-      current.push(row);
-      continue;
+  const containers = [list, ...[...list.children].filter((el) => el.hasAttribute(ITEMS))];
+  for (const container of containers) {
+    if (isFlowWindowed(container)) continue;
+    let current: HTMLElement[] = [];
+    for (const child of container.children) {
+      if (isRow(child) && isActivityRow(child)) {
+        current.push(child);
+        continue;
+      }
+      if (current.length > 0) runs.push(current);
+      current = [];
     }
     if (current.length > 0) runs.push(current);
-    current = [];
   }
-  if (current.length > 0) runs.push(current);
   return runs;
 }
 
@@ -54,16 +85,20 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
   let marked = new Set<HTMLElement>();
   let frame: number | null = null;
 
+  // Only a head row is a button; drop what we added when a row stops being one.
+  const releaseA11y = (el: HTMLElement) => {
+    if (el.dataset.wfOwnsA11y !== "1") return;
+    el.removeAttribute("role");
+    el.removeAttribute("tabindex");
+    el.removeAttribute("aria-expanded");
+    delete el.dataset.wfOwnsA11y;
+  };
+
   const clear = (el: HTMLElement) => {
     el.removeAttribute(HEAD);
     el.removeAttribute(HIDDEN);
     el.removeAttribute(LABEL);
-    if (el.dataset.wfOwnsA11y === "1") {
-      el.removeAttribute("role");
-      el.removeAttribute("tabindex");
-      el.removeAttribute("aria-expanded");
-      delete el.dataset.wfOwnsA11y;
-    }
+    releaseA11y(el);
   };
 
   const apply = () => {
@@ -96,6 +131,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
           else row.setAttribute(HIDDEN, "");
           row.removeAttribute(HEAD);
           row.removeAttribute(LABEL);
+          releaseA11y(row);
           next.add(row);
         }
       }
@@ -191,7 +227,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ["data-timeline-row-id", "style"],
+    attributeFilter: [ROW_ID, WINDOWED, "style"],
   });
   document.addEventListener("click", onClick, { capture: true, signal });
   document.addEventListener("keydown", onKeyDown, { capture: true, signal });
