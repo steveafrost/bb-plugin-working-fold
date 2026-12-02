@@ -20,8 +20,8 @@ export default function workingFold(bb: BbPluginApi) {
     },
     hideThinking: {
       type: "boolean",
-      label: "Hide thinking",
-      description: "Hide Thought rows except in windowed top-level timelines and closed steps.",
+      label: "Hide Thought rows in non-windowed lists",
+      description: "Applies only to top-level lists and live bundles. Thoughts stay visible in step summaries, expanded completed turns, and windowed lists.",
       default: FOLD_DEFAULTS.hideThinking,
     },
   });

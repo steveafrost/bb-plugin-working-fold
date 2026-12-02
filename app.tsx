@@ -1,12 +1,12 @@
 import { definePluginApp, useSettings } from "@get-bb/plugin-sdk/app";
 import { useEffect } from "react";
-import { setFoldConfig, startFold } from "./fold";
+import { applyFoldSettings, startFold } from "./fold";
 import "./app.css";
 
 function FoldSettingsBridge() {
   const { values, isLoading } = useSettings();
   useEffect(() => {
-    if (!isLoading) setFoldConfig(values);
+    applyFoldSettings(isLoading, values);
   }, [values, isLoading]);
   return null;
 }

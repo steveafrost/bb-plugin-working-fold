@@ -114,6 +114,7 @@ let onMutation: () => void;
 let disconnected: boolean;
 let startFold: typeof import("./fold.ts").startFold;
 let setFoldConfig: typeof import("./fold.ts").setFoldConfig;
+let applyFoldSettings: typeof import("./fold.ts").applyFoldSettings;
 let stop: (() => void) | null;
 
 beforeEach(async () => {
@@ -148,8 +149,8 @@ beforeEach(async () => {
     requestAnimationFrame: (fn: () => void) => (frames.set(++nextFrame, fn), nextFrame),
     cancelAnimationFrame: (id: number) => frames.delete(id),
   });
-  ({ startFold, setFoldConfig } = await import("./fold.ts"));
-  setFoldConfig(undefined);
+  ({ startFold, setFoldConfig, applyFoldSettings } = await import("./fold.ts"));
+  setFoldConfig({});
 });
 
 afterEach(() => stop?.());
@@ -279,7 +280,7 @@ test("long windowed list with every row mounted and no spacer: nothing is folded
 // In BB 0.51 the parent ID, button expansion, and nested list are the same
 // for both summary kinds. Only the host's header presentation differs.
 function bundle(children: FakeElement[], { windowed = false, live = true } = {}) {
-  const owner = summary(1);
+  const owner = row(`thr_1:t1:work-summary:${children[0]?.dataset.timelineRowId}`);
   const card = new FakeElement();
   const header = new FakeElement();
   header.setAttribute("class", "group/timeline-row");
@@ -301,7 +302,7 @@ function bundle(children: FakeElement[], { windowed = false, live = true } = {})
   owner.append(card);
   const outer = [activity(10), activity(11), owner, activity(12), activity(13)];
   timeline(windowed ? [windowSpacer(), ...outer] : outer, { windowed });
-  return { owner, outer, title, button, card, content };
+  return { owner, outer, title, button, card, content, items, list };
 }
 
 test("live bundle in an ordinary list: fold, expand, collapse, and clean up", () => {
@@ -461,9 +462,10 @@ test("legacy windowed list (bb before 0.50, absolute rows) still folds and close
 });
 
 const THOUGHT_HIDDEN = "data-wf-thinking-hidden";
-const thought = (n: number) => row(`thr_1:op:reasoning:${n}`);
+const thought = (n: number) => row(`thr_1:op:reasoning:kind:reasoning|turn:${n}`);
+const fileEdit = (n: number) => row(`thr_1:file-edit:item${n}:foo.ts:file-change:1`);
 
-function configure(values?: Record<string, unknown>) {
+function configure(values: Record<string, unknown> = {}) {
   setFoldConfig(values);
   flush();
 }
@@ -586,7 +588,7 @@ test("switching keepLast from 1 to 0 to 1 to 0 resets native collapse tracking",
   assertUntouched(rows);
 });
 
-test("a replacement outer bundle with the same ID can auto-collapse", () => {
+test("a replacement outer bundle with the same ID keeps native collapse history", () => {
   const { button } = bundle([activity(1), activity(2), activity(3)]);
   setFoldConfig({ keepLast: 0 });
   start();
@@ -594,7 +596,7 @@ test("a replacement outer bundle with the same ID can auto-collapse", () => {
   body.children.pop()!.parentElement = null;
   const replacement = bundle([activity(1), activity(2), activity(3)]);
   rerun();
-  assert.equal(replacement.button.clicks, 1);
+  assert.equal(replacement.button.clicks, 0);
 });
 
 test("zero mode folds all non-windowed activity rows and omits 'earlier'", () => {
@@ -610,7 +612,7 @@ test("zero mode folds all non-windowed activity rows and omits 'earlier'", () =>
 });
 
 test("hidden bundle Thoughts do not split runs, add to counts, or become fold heads", () => {
-  const thoughts = [thought(1), thought(3), row("thr_1:item:kind:reasoning")];
+  const thoughts = [thought(1), thought(3), thought(5)];
   const tools = [activity(2), activity(4), activity(6)];
   const rows = [thoughts[0]!, tools[0]!, thoughts[1]!, tools[1]!, thoughts[2]!, tools[2]!];
   bundle(rows, { windowed: true });
@@ -630,7 +632,7 @@ test("hidden bundle Thoughts do not split runs, add to counts, or become fold he
   configure({ hideThinking: true });
   stop!();
   assertUntouched(rows);
-  setFoldConfig(undefined);
+  setFoldConfig({});
   assert.equal(frames.size, 0);
 });
 
@@ -646,4 +648,124 @@ test("a windowing transition restores top-level Thoughts and leaves spacers alon
   rerun();
   assertUntouched([...rows, spacer]);
   assert.deepEqual(spacer.style, {});
+});
+
+for (const live of [true, false]) {
+  test(`Thought-first BB 0.51 ${live ? "live bundle" : "step summary"} stays visible`, () => {
+    const first = thought(1);
+    const { owner, button } = bundle([first, activity(2), activity(3), activity(4)], { live });
+    assert.equal(owner.dataset.timelineRowId, "thr_1:t1:work-summary:thr_1:op:reasoning:kind:reasoning|turn:1");
+    if (!live) button.setAttribute("aria-expanded", "false");
+    configure({ hideThinking: true });
+    start();
+    assertUntouched([owner]);
+    assert.equal(first.hasAttribute(THOUGHT_HIDDEN), live);
+  });
+}
+
+test("hideThinking applies to ordinary top-level Thoughts but not expanded completed turns", () => {
+  const topThought = thought(1);
+  const completed = row("thr_1:t2:completed-turn");
+  const completedList = new FakeElement();
+  completedList.setAttribute("data-timeline-row-list", "nested");
+  const completedThought = thought(2);
+  completedList.append(completedThought);
+  completed.append(completedList);
+  timeline([topThought, completed]);
+  configure({ hideThinking: true });
+  start();
+  assert.equal(topThought.hasAttribute(THOUGHT_HIDDEN), true);
+  assertUntouched([completedThought]);
+});
+
+for (const keepLast of [0, 1]) {
+  test(`windowed live bundle with keepLast ${keepLast} collapses once and respects reopen`, () => {
+    const rows = Array.from({ length: 20 }, (_, i) => i % 2 ? thought(i) : fileEdit(i + 1));
+    const { button, title, items } = bundle(rows);
+    items.setAttribute("data-timeline-virtual-spacer", "");
+    items.prepend(windowSpacer());
+    configure({ keepLast, hideThinking: true });
+    start();
+    assert.equal(button.clicks, 1);
+    assert.equal(button.getAttribute("aria-expanded"), "false");
+    assertUntouched(rows);
+    button.click(title);
+    rerun();
+    title.removeAttribute("class");
+    rerun();
+    title.setAttribute("class", "animate-shine");
+    rerun();
+    assert.equal(button.clicks, 2);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    assertUntouched(rows);
+  });
+}
+
+test("a live bundle switches from an inner fold to native collapse at the window threshold", () => {
+  const rows = Array.from({ length: 19 }, (_, i) => activity(i));
+  const { button, items } = bundle(rows);
+  start();
+  assert.equal(state(rows)[0], "collapsed");
+  const newest = activity(19);
+  items.append(newest);
+  items.prepend(windowSpacer());
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  rerun();
+  assert.equal(button.clicks, 1);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assertUntouched([...rows, newest]);
+});
+
+test("an explicit open before windowing prevents native fallback collapse", () => {
+  const { button, items } = bundle([activity(1), activity(2), activity(3)]);
+  button.setAttribute("aria-expanded", "false");
+  start();
+  button.click();
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  items.prepend(windowSpacer());
+  rerun();
+  assert.equal(button.clicks, 1);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+});
+
+test("windowed bundle spacers imply at least 20 rows, but not 20 non-Thoughts", () => {
+  const rows = [thought(1), thought(2)];
+  const { button, items } = bundle(rows);
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  items.prepend(windowSpacer());
+  configure({ keepLast: 0, hideThinking: true, minRun: 1 });
+  start();
+  assert.equal(button.clicks, 0);
+  assertUntouched(rows);
+  configure({ keepLast: 0, minRun: 20 });
+  assert.equal(button.clicks, 1);
+});
+
+test("BB 0.51 file-edit IDs count in top-level runs and live bundles", () => {
+  const top = [fileEdit(1), activity(2), fileEdit(3)];
+  const inner = [fileEdit(4), fileEdit(5), activity(6)];
+  timeline(top);
+  const { button } = bundle(inner);
+  start();
+  assert.deepEqual(state(top), ["collapsed", "hidden", "shown"]);
+  assert.deepEqual(state(inner), ["collapsed", "hidden", "shown"]);
+  configure({ keepLast: 0 });
+  assert.equal(button.clicks, 1);
+});
+
+test("missing or pending settings preserve fold config and native reopen history", () => {
+  const rows = [thought(1), fileEdit(1), activity(2), activity(3)];
+  const { button } = bundle(rows);
+  applyFoldSettings(false, { keepLast: 0, hideThinking: true });
+  start();
+  assert.equal(button.clicks, 1);
+  button.click();
+  applyFoldSettings(false, undefined);
+  applyFoldSettings(true, { keepLast: 1, hideThinking: false });
+  assert.equal(frames.size, 0);
+  rerun();
+  assert.equal(button.clicks, 2);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assert.equal(rows[0]!.hasAttribute(THOUGHT_HIDDEN), true);
+  assert.deepEqual(state(rows), ["shown", "shown", "shown", "shown"]);
 });
