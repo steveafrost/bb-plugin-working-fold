@@ -17,6 +17,10 @@ class FakeElement {
     this.tagName = tagName;
   }
 
+  get isConnected(): boolean {
+    return this === body || (this.parentElement?.isConnected ?? false);
+  }
+
   get classList() {
     return { contains: (name: string) => (this.getAttribute("class") ?? "").split(/\s+/).includes(name) };
   }
@@ -24,6 +28,7 @@ class FakeElement {
   closest(selector: string): FakeElement | null {
     for (let el: FakeElement | null = this; el; el = el.parentElement) {
       if (selector === "[data-timeline-row-id]" && el.hasAttribute("data-timeline-row-id")) return el;
+      if (selector === "button" && el.tagName === "BUTTON") return el;
     }
     return null;
   }
@@ -67,6 +72,7 @@ class FakeElement {
     this.children.unshift(el);
   }
   querySelectorAll(selector: string): FakeElement[] {
+    if (selector.includes(", ")) return selector.split(", ").flatMap((part) => this.querySelectorAll(part));
     const m = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
     const matches = (el: FakeElement) => selector.startsWith(".")
       ? el.classList.contains(selector.slice(1))
@@ -83,26 +89,45 @@ class FakeElement {
   }
 }
 
+class FakeButton extends FakeElement {
+  clicks = 0;
+
+  constructor() {
+    super("BUTTON");
+  }
+
+  click(target: FakeElement = this) {
+    click(target);
+    this.clicks++;
+    this.setAttribute("aria-expanded", String(this.getAttribute("aria-expanded") !== "true"));
+  }
+}
+
 type Listener = (event: { target: FakeElement; key?: string; preventDefault(): void; stopPropagation(): void }) => void;
 
 let body: FakeElement;
-let frames: Array<() => void>;
+let frames: Map<number, () => void>;
+let nextFrame: number;
 let listeners: Map<string, Listener>;
 let observed: { attributeFilter?: string[] } | null;
 let onMutation: () => void;
 let disconnected: boolean;
 let startFold: typeof import("./fold.ts").startFold;
+let setFoldConfig: typeof import("./fold.ts").setFoldConfig;
 let stop: (() => void) | null;
 
 beforeEach(async () => {
   body = new FakeElement();
-  frames = [];
+  frames = new Map();
+  nextFrame = 0;
   listeners = new Map();
   observed = null;
   disconnected = false;
   stop = null;
   Object.assign(globalThis, {
+    Element: FakeElement,
     HTMLElement: FakeElement,
+    HTMLButtonElement: FakeButton,
     document: {
       body,
       querySelectorAll: (selector: string) => body.querySelectorAll(selector),
@@ -120,10 +145,11 @@ beforeEach(async () => {
         disconnected = true;
       }
     },
-    requestAnimationFrame: (fn: () => void) => frames.push(fn),
-    cancelAnimationFrame: () => {},
+    requestAnimationFrame: (fn: () => void) => (frames.set(++nextFrame, fn), nextFrame),
+    cancelAnimationFrame: (id: number) => frames.delete(id),
   });
-  ({ startFold } = await import("./fold.ts"));
+  ({ startFold, setFoldConfig } = await import("./fold.ts"));
+  setFoldConfig(undefined);
 });
 
 afterEach(() => stop?.());
@@ -139,7 +165,9 @@ function rerun() {
   flush();
 }
 function flush() {
-  for (const fn of frames.splice(0)) fn();
+  const pending = [...frames.values()];
+  frames.clear();
+  for (const fn of pending) fn();
 }
 function click(target: FakeElement) {
   listeners.get("click")!({ target, preventDefault() {}, stopPropagation() {} });
@@ -180,6 +208,7 @@ const FOLD_ATTRS = [
   "data-wf-hidden",
   "data-wf-label",
   "data-wf-owns-a11y",
+  "data-wf-thinking-hidden",
   "role",
   "tabindex",
   "aria-expanded",
@@ -254,7 +283,7 @@ function bundle(children: FakeElement[], { windowed = false, live = true } = {})
   const card = new FakeElement();
   const header = new FakeElement();
   header.setAttribute("class", "group/timeline-row");
-  const button = new FakeElement("BUTTON");
+  const button = new FakeButton();
   const title = new FakeElement("SPAN");
   button.setAttribute("aria-expanded", "true");
   (live ? title : button).setAttribute("class", live ? "animate-shine" : "text-subtle-foreground");
@@ -272,7 +301,7 @@ function bundle(children: FakeElement[], { windowed = false, live = true } = {})
   owner.append(card);
   const outer = [activity(10), activity(11), owner, activity(12), activity(13)];
   timeline(windowed ? [windowSpacer(), ...outer] : outer, { windowed });
-  return { outer, title, button };
+  return { owner, outer, title, button, card, content };
 }
 
 test("live bundle in an ordinary list: fold, expand, collapse, and clean up", () => {
@@ -429,4 +458,192 @@ test("legacy windowed list (bb before 0.50, absolute rows) still folds and close
   start();
   assert.deepEqual(state(rows), ["collapsed", "hidden", "hidden", "shown"]);
   assert.equal(rows[3]!.style.translate, "0 -96px");
+});
+
+const THOUGHT_HIDDEN = "data-wf-thinking-hidden";
+const thought = (n: number) => row(`thr_1:op:reasoning:${n}`);
+
+function configure(values?: Record<string, unknown>) {
+  setFoldConfig(values);
+  flush();
+}
+
+test("settings normalize integers, clamp both bounds, and fall back to defaults", () => {
+  const rows = Array.from({ length: 20 }, (_, i) => activity(i));
+  timeline(rows);
+  start();
+  setFoldConfig({ minRun: 200, keepLast: "100" });
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "19 earlier steps");
+  assert.equal(frames.size, 1);
+  flush();
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "10 earlier steps");
+  configure({ minRun: -5, keepLast: -9 });
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "20 steps");
+  configure({ minRun: "2.9", keepLast: 2.9 });
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "18 earlier steps");
+  configure({ minRun: false, keepLast: Infinity });
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "19 earlier steps");
+  configure();
+  assert.equal(frames.size, 0);
+});
+
+test("keepLast larger than a short run never folds it", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  timeline(rows);
+  setFoldConfig({ keepLast: 5 });
+  start();
+  assertUntouched(rows);
+});
+
+test("abort cancels a pending settings pass and releases all plugin state", () => {
+  const rows = [thought(1), activity(2), activity(3), activity(4)];
+  timeline(rows);
+  const controller = new AbortController();
+  configure({ hideThinking: true });
+  stop = startFold(controller.signal);
+  flush();
+  assert.equal(rows[0]!.hasAttribute(THOUGHT_HIDDEN), true);
+  assert.equal(rows[1]!.getAttribute("data-wf-head"), "collapsed");
+  setFoldConfig({ keepLast: 0 });
+  assert.equal(frames.size, 1);
+  controller.abort();
+  assertUntouched(rows);
+  assert.equal(disconnected, true);
+  assert.equal(listeners.size, 0);
+  assert.equal(frames.size, 0);
+  setFoldConfig({ keepLast: 1 });
+  assert.equal(frames.size, 0);
+  startFold(controller.signal)();
+  assert.equal(frames.size, 0);
+});
+
+test("native collapse clicks once and respects a manual reopen after the body remounts", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  const { button, title, card, content, outer } = bundle(rows, { windowed: true });
+  setFoldConfig({ keepLast: 0 });
+  start();
+  assert.equal(button.clicks, 1);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.ok(observed?.attributeFilter?.includes("aria-expanded"));
+  card.children.pop();
+  content.parentElement = null;
+  rerun();
+  button.click(title);
+  card.append(content);
+  rerun();
+  rerun();
+  assert.equal(button.clicks, 2);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assertUntouched([...outer, ...rows]);
+});
+
+test("native collapse obeys minRun and does not count hidden Thoughts", () => {
+  const rows = [activity(1), thought(2), activity(3)];
+  const { button } = bundle(rows);
+  setFoldConfig({ keepLast: 0, hideThinking: true });
+  start();
+  assert.equal(button.clicks, 0);
+  configure({ keepLast: 0, hideThinking: true, minRun: 2 });
+  assert.equal(button.clicks, 1);
+});
+
+test("a native bundle that starts closed stays open after an explicit open", () => {
+  const { button, title } = bundle([activity(1), activity(2), activity(3)]);
+  button.setAttribute("aria-expanded", "false");
+  setFoldConfig({ keepLast: 0 });
+  start();
+  assert.equal(button.clicks, 0);
+  button.click(title);
+  rerun();
+  assert.equal(button.clicks, 1);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+});
+
+test("zero mode leaves closed step summaries alone", () => {
+  const rows = [activity(1), thought(2), activity(3), activity(4)];
+  const { outer, button } = bundle(rows, { live: false });
+  setFoldConfig({ keepLast: 0, hideThinking: true });
+  start();
+  assert.equal(button.clicks, 0);
+  assertUntouched([...outer, ...rows]);
+});
+
+test("switching keepLast from 1 to 0 to 1 to 0 resets native collapse tracking", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  const { button } = bundle(rows);
+  start();
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "shown"]);
+  configure({ keepLast: 0 });
+  assert.equal(button.clicks, 1);
+  assertUntouched(rows);
+  button.click();
+  rerun();
+  assert.equal(button.clicks, 2);
+  configure({ keepLast: 1 });
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "shown"]);
+  configure({ keepLast: 0 });
+  assert.equal(button.clicks, 3);
+  assertUntouched(rows);
+});
+
+test("a replacement outer bundle with the same ID can auto-collapse", () => {
+  const { button } = bundle([activity(1), activity(2), activity(3)]);
+  setFoldConfig({ keepLast: 0 });
+  start();
+  assert.equal(button.clicks, 1);
+  body.children.pop()!.parentElement = null;
+  const replacement = bundle([activity(1), activity(2), activity(3)]);
+  rerun();
+  assert.equal(replacement.button.clicks, 1);
+});
+
+test("zero mode folds all non-windowed activity rows and omits 'earlier'", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  timeline(rows);
+  setFoldConfig({ keepLast: 0 });
+  start();
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "hidden"]);
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "3 steps");
+  click(rows[0]!);
+  assert.deepEqual(state(rows), ["expanded", "shown", "shown"]);
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "Hide 3 steps");
+});
+
+test("hidden bundle Thoughts do not split runs, add to counts, or become fold heads", () => {
+  const thoughts = [thought(1), thought(3), row("thr_1:item:kind:reasoning")];
+  const tools = [activity(2), activity(4), activity(6)];
+  const rows = [thoughts[0]!, tools[0]!, thoughts[1]!, tools[1]!, thoughts[2]!, tools[2]!];
+  bundle(rows, { windowed: true });
+  start();
+  assert.equal(thoughts[0]!.getAttribute("data-wf-head"), "collapsed");
+  configure({ hideThinking: "true" });
+  for (const el of thoughts) {
+    assert.equal(el.hasAttribute(THOUGHT_HIDDEN), true);
+    assert.equal(el.hasAttribute("data-wf-head"), false);
+    assert.equal(el.hasAttribute("data-wf-hidden"), false);
+  }
+  assert.deepEqual(state(tools), ["collapsed", "hidden", "shown"]);
+  assert.equal(tools[0]!.getAttribute("data-wf-label"), "2 earlier steps");
+  configure({ hideThinking: "false" });
+  assert.equal(thoughts[0]!.getAttribute("data-wf-label"), "5 earlier steps");
+  assert.ok(thoughts.every((el) => !el.hasAttribute(THOUGHT_HIDDEN)));
+  configure({ hideThinking: true });
+  stop!();
+  assertUntouched(rows);
+  setFoldConfig(undefined);
+  assert.equal(frames.size, 0);
+});
+
+test("a windowing transition restores top-level Thoughts and leaves spacers alone", () => {
+  const rows = [thought(1), activity(2), activity(3), activity(4)];
+  const { items } = timeline(rows);
+  setFoldConfig({ hideThinking: true });
+  start();
+  assert.equal(rows[0]!.hasAttribute(THOUGHT_HIDDEN), true);
+  const spacer = windowSpacer();
+  items.prepend(spacer);
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  rerun();
+  assertUntouched([...rows, spacer]);
+  assert.deepEqual(spacer.style, {});
 });

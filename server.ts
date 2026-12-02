@@ -1,1 +1,28 @@
-export default function workingFold() {}
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { FOLD_DEFAULTS, FOLD_LIMITS } from "./config.ts";
+
+export default function workingFold(bb: BbPluginApi) {
+  bb.settings.define({
+    keepLast: {
+      type: "number",
+      label: "Keep last activity rows",
+      description: "Rows to leave visible at the end of a run. Set to 0 to auto-collapse live bundles.",
+      default: FOLD_DEFAULTS.keepLast,
+      experimental_schema: z.number().int().min(FOLD_LIMITS.keepLast[0]).max(FOLD_LIMITS.keepLast[1]),
+    },
+    minRun: {
+      type: "number",
+      label: "Minimum activity rows",
+      description: "Minimum activity rows before a run folds or a live bundle auto-collapses.",
+      default: FOLD_DEFAULTS.minRun,
+      experimental_schema: z.number().int().min(FOLD_LIMITS.minRun[0]).max(FOLD_LIMITS.minRun[1]),
+    },
+    hideThinking: {
+      type: "boolean",
+      label: "Hide thinking",
+      description: "Hide Thought rows except in windowed top-level timelines and closed steps.",
+      default: FOLD_DEFAULTS.hideThinking,
+    },
+  });
+}

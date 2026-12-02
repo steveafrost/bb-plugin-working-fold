@@ -17,6 +17,8 @@
 // lists are left unfolded. Any other non-row child (a spacer, the unread
 // divider) ends a run.
 
+import { FOLD_DEFAULTS, parseFoldConfig, type FoldOptions } from "./config.ts";
+
 const TOP_LEVEL_LIST = '[data-timeline-row-list="top-level"]';
 const BUNDLE_LIST = '[data-timeline-row-list="bundle"]';
 const ROW_ID = "data-timeline-row-id";
@@ -26,29 +28,32 @@ const WINDOWED = "data-timeline-virtual-spacer";
 const WINDOW_SPACER = "data-timeline-window-spacer";
 const WORK_SUMMARY = /^[^:]+:[^:]+:work-summary:/;
 const SINGLE_ACTIVITY =
-  /^[^:]+:(?:tool|command|file-read|search|file-change|web-search|web-fetch|extension|plan-steps|image-view|op:reasoning):/;
+  /^[^:]+:(?:tool|command|file-read|search|file-change|web-search|web-fetch|extension|plan-steps|image-view):/;
 
 const HEAD = "data-wf-head";
 const HIDDEN = "data-wf-hidden";
 const LABEL = "data-wf-label";
 
-export interface FoldOptions {
-  /** Fold only runs at least this long (rows). */
-  minRun: number;
-  /** Rows at the end of each run that stay visible. */
-  keepLast: number;
-}
+const THINKING_HIDDEN = "data-wf-thinking-hidden";
 
-const DEFAULTS: FoldOptions = { minRun: 3, keepLast: 1 };
+let config = FOLD_DEFAULTS;
+const configListeners = new Set<(next: FoldOptions) => void>();
+
+export function setFoldConfig(values: Record<string, unknown> | undefined): void {
+  const next = parseFoldConfig(values);
+  if (next.keepLast === config.keepLast && next.minRun === config.minRun && next.hideThinking === config.hideThinking) return;
+  config = next;
+  for (const listener of configListeners) listener(next);
+}
 
 // BB 0.51 uses the same work-summary ID and bundle list for both kinds.
 // Its own header button distinguishes a closed step (summary tone) from the
 // latest live bundle (shimmer). Inspect only this row's header, not its body.
-function summaryHeader(row: HTMLElement): Element | null {
+function summaryHeader(row: HTMLElement): HTMLButtonElement | null {
   const header = row.children[0]?.children[0];
   if (!header?.classList.contains("group/timeline-row")) return null;
   const button = header.children[0];
-  return button?.tagName === "BUTTON" && button.hasAttribute("aria-expanded") ? button : null;
+  return button instanceof HTMLButtonElement && button.hasAttribute("aria-expanded") ? button : null;
 }
 
 function isLiveBundle(row: HTMLElement): boolean {
@@ -56,9 +61,13 @@ function isLiveBundle(row: HTMLElement): boolean {
     !!summaryHeader(row)?.querySelector(".animate-shine");
 }
 
+function isThinkingRow(row: HTMLElement): boolean {
+  return /:op:reasoning:|:kind:reasoning(?::|$)/.test(row.dataset.timelineRowId ?? "");
+}
+
 function isActivityRow(row: HTMLElement): boolean {
   const id = row.dataset.timelineRowId ?? "";
-  if (!WORK_SUMMARY.test(id)) return SINGLE_ACTIVITY.test(id);
+  if (!WORK_SUMMARY.test(id)) return SINGLE_ACTIVITY.test(id) || isThinkingRow(row);
   return !summaryHeader(row)?.classList.contains("text-subtle-foreground") && !isLiveBundle(row);
 }
 
@@ -78,13 +87,20 @@ function isFlowWindowed(container: Element): boolean {
   return false;
 }
 
-function collectRuns(list: Element): HTMLElement[][] {
+function collectRuns(list: Element, hideThinking: boolean, hiddenThoughts: Set<HTMLElement>): HTMLElement[][] {
   const runs: HTMLElement[][] = [];
   const containers = [list, ...[...list.children].filter((el) => el.hasAttribute(ITEMS))];
   for (const container of containers) {
     if (isFlowWindowed(container)) continue;
+    // BB 0.51 ignores zero-height measurements when it builds spacer heights.
+    // Leave windowed top-level Thoughts visible (including legacy absolute rows).
+    const canHideThinking = hideThinking && !list.hasAttribute(WINDOWED) && !container.hasAttribute(WINDOWED);
     let current: HTMLElement[] = [];
     for (const child of container.children) {
+      if (canHideThinking && isRow(child) && isThinkingRow(child)) {
+        hiddenThoughts.add(child);
+        continue;
+      }
       if (isRow(child) && isActivityRow(child)) {
         current.push(child);
         continue;
@@ -97,11 +113,16 @@ function collectRuns(list: Element): HTMLElement[][] {
   return runs;
 }
 
-export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {}): () => void {
-  const opts = { ...DEFAULTS, ...options };
+export function startFold(signal: AbortSignal): () => void {
+  if (signal.aborted) return () => {};
+  let opts = config;
   const expanded = new Set<string>();
+  // Track the outer row rather than the nested list, which BB can unmount on collapse.
+  const handledBundles = new Map<string, HTMLElement>();
   let marked = new Set<HTMLElement>();
+  let hiddenThoughts = new Set<HTMLElement>();
   let frame: number | null = null;
+  let disposed = false;
 
   // Only a head row is a button; drop what we added when a row stops being one.
   const releaseA11y = (el: HTMLElement) => {
@@ -122,16 +143,30 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
   const apply = () => {
     frame = null;
     const next = new Set<HTMLElement>();
-    const lists = [...document.querySelectorAll(TOP_LEVEL_LIST)];
-    for (const list of document.querySelectorAll(BUNDLE_LIST)) {
-      const owner = list.closest(ROW);
-      // BB observes and reconciles the outer windowed row's height. Only the
-      // inner rows change; the outer row and its spacer stay under BB control.
-      if (owner instanceof HTMLElement && isLiveBundle(owner)) lists.push(list);
+    const nextThoughts = new Set<HTMLElement>();
+    const nativeToggles: HTMLButtonElement[] = [];
+    for (const [id, owner] of handledBundles) {
+      if (!owner.isConnected || owner.dataset.timelineRowId !== id || !isLiveBundle(owner)) handledBundles.delete(id);
     }
-    for (const list of lists) {
-      for (const run of collectRuns(list)) {
-        if (run.length < opts.minRun) continue;
+    // BB reconciles the outer windowed row's height when its inner list changes.
+    for (const list of document.querySelectorAll(`${TOP_LEVEL_LIST}, ${BUNDLE_LIST}`)) {
+      const inBundle = list.getAttribute("data-timeline-row-list") === "bundle";
+      const owner = inBundle ? list.closest(ROW) : null;
+      if (inBundle && !(owner instanceof HTMLElement && isLiveBundle(owner))) continue;
+      const runs = collectRuns(list, opts.hideThinking, nextThoughts);
+      if (owner instanceof HTMLElement && opts.keepLast === 0) {
+        const id = owner.dataset.timelineRowId!;
+        const button = summaryHeader(owner);
+        const count = runs.reduce((total, run) => total + run.length, 0);
+        if (handledBundles.get(id) !== owner && button?.getAttribute("aria-expanded") === "true" && count >= opts.minRun) {
+          handledBundles.set(id, owner);
+          nativeToggles.push(button);
+        }
+        // Never replace BB's native toggle with inner fold rows in this mode.
+        continue;
+      }
+      for (const run of runs) {
+        if (run.length < opts.minRun || run.length <= opts.keepLast) continue;
         const folded = run.slice(0, run.length - opts.keepLast);
         const head = folded[0];
         if (!head) continue;
@@ -139,15 +174,18 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
         const open = expanded.has(key);
         const n = folded.length;
         const noun = n === 1 ? "step" : "steps";
+        const label = `${n}${opts.keepLast > 0 ? " earlier" : ""} ${noun}`;
 
         head.setAttribute(HEAD, open ? "expanded" : "collapsed");
-        head.setAttribute(LABEL, open ? `Hide ${n} earlier ${noun}` : `${n} earlier ${noun}`);
-        if (!head.hasAttribute("role")) {
+        head.setAttribute(LABEL, open ? `Hide ${label}` : label);
+        if (!head.hasAttribute("role") && !head.hasAttribute("tabindex") && !head.hasAttribute("aria-expanded")) {
           head.setAttribute("role", "button");
           head.setAttribute("tabindex", "0");
           head.dataset.wfOwnsA11y = "1";
         }
-        if (head.dataset.wfOwnsA11y === "1") head.setAttribute("aria-expanded", String(open));
+        if (head.dataset.wfOwnsA11y === "1" && head.getAttribute("aria-expanded") !== String(open)) {
+          head.setAttribute("aria-expanded", String(open));
+        }
         head.removeAttribute(HIDDEN);
         next.add(head);
 
@@ -163,7 +201,13 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     }
     for (const el of marked) if (!next.has(el)) clear(el);
     marked = next;
+    for (const el of hiddenThoughts) if (!nextThoughts.has(el)) el.removeAttribute(THINKING_HIDDEN);
+    for (const el of nextThoughts) if (!el.hasAttribute(THINKING_HIDDEN)) el.setAttribute(THINKING_HIDDEN, "");
+    hiddenThoughts = nextThoughts;
     compensateVirtualGaps();
+    for (const button of nativeToggles) {
+      if (button.isConnected && button.getAttribute("aria-expanded") === "true") button.click();
+    }
   };
 
   // bb virtualizes long timelines: rows are position:absolute at measured
@@ -222,7 +266,12 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
   };
 
   const schedule = () => {
-    if (frame === null) frame = requestAnimationFrame(apply);
+    if (!disposed && frame === null) frame = requestAnimationFrame(apply);
+  };
+  const updateConfig = (next: FoldOptions) => {
+    if (opts.keepLast === 0 && next.keepLast > 0) handledBundles.clear();
+    opts = next;
+    schedule();
   };
 
   const toggleFrom = (event: Event): boolean => {
@@ -233,6 +282,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     else expanded.add(key);
     event.preventDefault();
     event.stopPropagation();
+    if (frame !== null) cancelAnimationFrame(frame);
     apply();
     return true;
   };
@@ -241,7 +291,14 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
   // collapsed since its children are hidden) toggle; clicks inside an expanded
   // head's own content keep bb's behavior.
   const onClick = (event: MouseEvent) => {
-    toggleFrom(event);
+    if (toggleFrom(event) || opts.keepLast !== 0) return;
+    // Record an explicit open even if the bundle started closed or was below minRun.
+    const button = event.target instanceof Element ? event.target.closest("button") : null;
+    const owner = button?.closest(ROW);
+    if (button?.getAttribute("aria-expanded") === "false" &&
+        owner instanceof HTMLElement && isLiveBundle(owner) && button === summaryHeader(owner)) {
+      handledBundles.set(owner.dataset.timelineRowId!, owner);
+    }
   };
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Enter" || event.key === " ") toggleFrom(event);
@@ -252,20 +309,33 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: [ROW_ID, WINDOWED, "style", "class"],
+    attributeFilter: [ROW_ID, WINDOWED, WINDOW_SPACER, "style", "class", "aria-expanded"],
   });
   document.addEventListener("click", onClick, { capture: true, signal });
   document.addEventListener("keydown", onKeyDown, { capture: true, signal });
+  configListeners.add(updateConfig);
   schedule();
 
-  return () => {
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    signal.removeEventListener("abort", dispose);
+    configListeners.delete(updateConfig);
     observer.disconnect();
     if (frame !== null) cancelAnimationFrame(frame);
     document.removeEventListener("click", onClick, { capture: true });
     document.removeEventListener("keydown", onKeyDown, { capture: true });
     for (const el of marked) clear(el);
     marked.clear();
+    for (const el of hiddenThoughts) el.removeAttribute(THINKING_HIDDEN);
+    hiddenThoughts.clear();
+    expanded.clear();
+    handledBundles.clear();
     for (const el of shifted) el.style.translate = "";
     for (const el of containers) el.style.marginBottom = "";
-  };
+    shifted.clear();
+    containers.clear();
+  }
+  signal.addEventListener("abort", dispose, { once: true });
+  return dispose;
 }

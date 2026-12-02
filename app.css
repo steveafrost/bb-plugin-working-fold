@@ -1,3 +1,7 @@
+[data-wf-thinking-hidden] {
+  display: none !important;
+}
+
 /* Hide ordinary rows outright. Legacy absolutely positioned rows need a
    small non-zero height because BB ignores 0px virtualizer measurements. */
 [data-wf-hidden]:not([style*="position: absolute"]) {
