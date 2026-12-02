@@ -17,8 +17,10 @@
 // lists are left unfolded. Any other non-row child (a spacer, the unread
 // divider) ends a run.
 
-const ROW_LIST = '[data-timeline-row-list="top-level"]';
+const TOP_LEVEL_LIST = '[data-timeline-row-list="top-level"]';
+const BUNDLE_LIST = '[data-timeline-row-list="bundle"]';
 const ROW_ID = "data-timeline-row-id";
+const ROW = `[${ROW_ID}]`;
 const ITEMS = "data-timeline-items";
 const WINDOWED = "data-timeline-virtual-spacer";
 const WINDOW_SPACER = "data-timeline-window-spacer";
@@ -39,9 +41,25 @@ export interface FoldOptions {
 
 const DEFAULTS: FoldOptions = { minRun: 3, keepLast: 1 };
 
+// BB 0.51 uses the same work-summary ID and bundle list for both kinds.
+// Its own header button distinguishes a closed step (summary tone) from the
+// latest live bundle (shimmer). Inspect only this row's header, not its body.
+function summaryHeader(row: HTMLElement): Element | null {
+  const header = row.children[0]?.children[0];
+  if (!header?.classList.contains("group/timeline-row")) return null;
+  const button = header.children[0];
+  return button?.tagName === "BUTTON" && button.hasAttribute("aria-expanded") ? button : null;
+}
+
+function isLiveBundle(row: HTMLElement): boolean {
+  return WORK_SUMMARY.test(row.dataset.timelineRowId ?? "") &&
+    !!summaryHeader(row)?.querySelector(".animate-shine");
+}
+
 function isActivityRow(row: HTMLElement): boolean {
   const id = row.dataset.timelineRowId ?? "";
-  return WORK_SUMMARY.test(id) || SINGLE_ACTIVITY.test(id);
+  if (!WORK_SUMMARY.test(id)) return SINGLE_ACTIVITY.test(id);
+  return !summaryHeader(row)?.classList.contains("text-subtle-foreground") && !isLiveBundle(row);
 }
 
 function isRow(el: Element): el is HTMLElement {
@@ -104,7 +122,14 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
   const apply = () => {
     frame = null;
     const next = new Set<HTMLElement>();
-    for (const list of document.querySelectorAll(ROW_LIST)) {
+    const lists = [...document.querySelectorAll(TOP_LEVEL_LIST)];
+    for (const list of document.querySelectorAll(BUNDLE_LIST)) {
+      const owner = list.closest(ROW);
+      // BB observes and reconciles the outer windowed row's height. Only the
+      // inner rows change; the outer row and its spacer stay under BB control.
+      if (owner instanceof HTMLElement && isLiveBundle(owner)) lists.push(list);
+    }
+    for (const list of lists) {
       for (const run of collectRuns(list)) {
         if (run.length < opts.minRun) continue;
         const folded = run.slice(0, run.length - opts.keepLast);
@@ -157,7 +182,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
       const rows = [...items.children].filter(
         (el): el is HTMLElement => el instanceof HTMLElement && el.style.position === "absolute",
       );
-      if (rows.length === 0) continue;
+      if (rows.length === 0 || isFlowWindowed(items)) continue;
       rows.sort((a, b) => parseFloat(a.style.top) - parseFloat(b.style.top));
       const visible = rows.filter((r) => !r.hasAttribute(HIDDEN));
       let gap = 8;
@@ -227,7 +252,7 @@ export function startFold(signal: AbortSignal, options: Partial<FoldOptions> = {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: [ROW_ID, WINDOWED, "style"],
+    attributeFilter: [ROW_ID, WINDOWED, "style", "class"],
   });
   document.addEventListener("click", onClick, { capture: true, signal });
   document.addEventListener("keydown", onKeyDown, { capture: true, signal });

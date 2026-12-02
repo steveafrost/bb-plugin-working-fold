@@ -1,6 +1,5 @@
-/* Rows folded behind a head row. bb's virtualizer ignores 0px measurements
-   (it falls back to the cached height, leaving a blank gap), so collapse to a
-   tiny non-zero height instead of display:none. */
+/* Hide ordinary rows outright. Legacy absolutely positioned rows need a
+   small non-zero height because BB ignores 0px virtualizer measurements. */
 [data-wf-hidden]:not([style*="position: absolute"]) {
   display: none !important;
 }

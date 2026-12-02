@@ -1,6 +1,6 @@
 // Regression tests for the fold logic, run with `npm test` (Node 24+, which
 // strips the types). They use a small stand-in DOM that implements only what
-// fold.ts touches, shaped like the timeline bb 0.50.1 renders.
+// fold.ts touches, shaped like the timeline bb 0.51 renders.
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 
@@ -9,6 +9,28 @@ class FakeElement {
   children: FakeElement[] = [];
   style: Record<string, string> = {};
   height = 40;
+  parentElement: FakeElement | null = null;
+
+  tagName: string;
+
+  constructor(tagName = "DIV") {
+    this.tagName = tagName;
+  }
+
+  get classList() {
+    return { contains: (name: string) => (this.getAttribute("class") ?? "").split(/\s+/).includes(name) };
+  }
+
+  closest(selector: string): FakeElement | null {
+    for (let el: FakeElement | null = this; el; el = el.parentElement) {
+      if (selector === "[data-timeline-row-id]" && el.hasAttribute("data-timeline-row-id")) return el;
+    }
+    return null;
+  }
+
+  querySelector(selector: string) {
+    return this.querySelectorAll(selector)[0] ?? null;
+  }
 
   get dataset(): Record<string, string | undefined> {
     const name = (key: string) => `data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
@@ -37,19 +59,22 @@ class FakeElement {
     return { height: this.height };
   }
   append(...els: FakeElement[]) {
+    for (const el of els) el.parentElement = this;
     this.children.push(...els);
   }
   prepend(el: FakeElement) {
+    el.parentElement = this;
     this.children.unshift(el);
   }
-  /** Supports `[name]` and `[name="value"]` only. */
   querySelectorAll(selector: string): FakeElement[] {
     const m = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
-    if (!m) throw new Error(`unsupported selector ${selector}`);
+    const matches = (el: FakeElement) => selector.startsWith(".")
+      ? el.classList.contains(selector.slice(1))
+      : !!m && el.attrs.has(m[1]!) && (m[2] === undefined || el.attrs.get(m[1]!) === m[2]);
     const found: FakeElement[] = [];
     const walk = (el: FakeElement) => {
       for (const child of el.children) {
-        if (child.attrs.has(m[1]!) && (m[2] === undefined || child.attrs.get(m[1]!) === m[2])) found.push(child);
+        if (matches(child)) found.push(child);
         walk(child);
       }
     };
@@ -220,6 +245,85 @@ test("long windowed list with every row mounted and no spacer: nothing is folded
   timeline(rows, { windowed: true });
   start();
   assertUntouched(rows);
+});
+
+// In BB 0.51 the parent ID, button expansion, and nested list are the same
+// for both summary kinds. Only the host's header presentation differs.
+function bundle(children: FakeElement[], { windowed = false, live = true } = {}) {
+  const owner = summary(1);
+  const card = new FakeElement();
+  const header = new FakeElement();
+  header.setAttribute("class", "group/timeline-row");
+  const button = new FakeElement("BUTTON");
+  const title = new FakeElement("SPAN");
+  button.setAttribute("aria-expanded", "true");
+  (live ? title : button).setAttribute("class", live ? "animate-shine" : "text-subtle-foreground");
+  button.append(title);
+  header.append(button);
+  const content = new FakeElement();
+  const list = new FakeElement();
+  list.setAttribute("data-timeline-row-list", "bundle");
+  const items = new FakeElement();
+  items.setAttribute("data-timeline-items", "");
+  items.append(...children);
+  list.append(items);
+  content.append(list);
+  card.append(header, content);
+  owner.append(card);
+  const outer = [activity(10), activity(11), owner, activity(12), activity(13)];
+  timeline(windowed ? [windowSpacer(), ...outer] : outer, { windowed });
+  return { outer, title, button };
+}
+
+test("live bundle in an ordinary list: fold, expand, collapse, and clean up", () => {
+  const rows = [row("thr_1:tool:1"), row("thr_1:op:reasoning:2"), row("thr_1:tool:3")];
+  const { outer } = bundle(rows);
+  start();
+  assertUntouched(outer);
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "shown"]);
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "2 earlier steps");
+  click(rows[0]!);
+  assert.deepEqual(state(rows), ["expanded", "shown", "shown"]);
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "Hide 2 earlier steps");
+  click(rows[0]!);
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "shown"]);
+  stop!();
+  stop = null;
+  assertUntouched(rows);
+});
+
+test("live bundle in a flow-windowed list: only its inner rows fold", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  const { outer } = bundle(rows, { windowed: true });
+  start();
+  assertUntouched(outer);
+  for (const row of outer) assert.deepEqual(row.style, {});
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "shown"]);
+  click(rows[0]!);
+  assert.deepEqual(state(rows), ["expanded", "shown", "shown"]);
+  assertUntouched(outer);
+});
+
+test("user-expanded step-summary stays untouched even with shimmer in its body", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  const nestedShimmer = new FakeElement("SPAN");
+  nestedShimmer.setAttribute("class", "animate-shine");
+  rows[0]!.append(nestedShimmer);
+  const { outer } = bundle(rows, { live: false });
+  start();
+  assertUntouched([...outer, ...rows]);
+});
+
+test("same summary ID becomes a closed step: restore the previously folded children", () => {
+  const rows = [activity(1), activity(2), activity(3)];
+  const { outer, title, button } = bundle(rows);
+  start();
+  assert.deepEqual(state(rows), ["collapsed", "hidden", "shown"]);
+  assert.ok(observed?.attributeFilter?.includes("class"));
+  title.removeAttribute("class");
+  button.setAttribute("class", "text-subtle-foreground");
+  rerun();
+  assertUntouched([...outer, ...rows]);
 });
 
 test("a window spacer between mounted rows never joins them into one run", () => {
