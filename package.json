@@ -3,24 +3,35 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "bb": ">=0.46",
-    "bbPluginSdk": ">=0.6.37"
+    "bb": ">=0.51",
+    "bbPluginSdk": ">=0.6.216"
+  },
+  "keywords": ["bb-plugin", "timeline", "tool-calls", "folding", "collapse", "reasoning"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/steveafrost/bb-plugin-working-fold.git"
   },
   "bb": {
-    "name": "Working Fold [Experimental]",
-    "description": "Folds earlier tool groups of a running turn into one expandable row, keeping the latest group live.",
-    "branding": { "icon": "ListCollapse" },
+    "name": "Working Fold",
+    "description": "Fold long runs of live tool calls into one expandable row, keeping the newest step visible while an agent works.",
+    "branding": { "icon": "ListEnd" },
     "server": "./server.ts",
     "app": "./app.tsx",
     "skills": []
+  },
+  "bbMarketplace": {
+    "category": "thread-content",
+    "screenshots": ["./screenshots/folded-timeline.png", "./screenshots/settings.png"]
+  },
+  "dependencies": {
+    "zod": "^4.6.1"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.216",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
-    "typescript": "^5.7.0",
-    "zod": "^4.6.1"
+    "typescript": "^5.7.0"
   },
   "license": "MIT",
   "scripts": { "build": "bb plugin build", "typecheck": "tsc --noEmit", "test": "node --test fold.test.ts" }
