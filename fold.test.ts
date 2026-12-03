@@ -28,6 +28,7 @@ class FakeElement {
   closest(selector: string): FakeElement | null {
     for (let el: FakeElement | null = this; el; el = el.parentElement) {
       if (selector === "[data-timeline-row-id]" && el.hasAttribute("data-timeline-row-id")) return el;
+      if (selector === '[data-timeline-row-list="bundle"]' && el.dataset.timelineRowList === "bundle") return el;
       if (selector === "button" && el.tagName === "BUTTON") return el;
     }
     return null;
@@ -716,6 +717,50 @@ test("a live bundle switches from an inner fold to native collapse at the window
   assertUntouched([...rows, newest]);
 });
 
+test("an expanded inner fold prevents native collapse at the window threshold", () => {
+  const rows = Array.from({ length: 19 }, (_, i) => activity(i));
+  const { button, items } = bundle(rows);
+  start();
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "18 earlier steps");
+  click(rows[0]!);
+  assert.equal(rows[0]!.getAttribute("data-wf-head"), "expanded");
+
+  const newest = activity(19);
+  items.append(newest);
+  items.prepend(windowSpacer());
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  rerun();
+  assert.equal(button.clicks, 0);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assertUntouched([...rows, newest]);
+});
+
+for (const keepLast of [0, 1]) {
+  test(`a manual open during a shimmer pause prevents native collapse with keepLast ${keepLast}`, () => {
+    const { button, title, items } = bundle([activity(0), activity(1)]);
+    configure({ keepLast });
+    button.setAttribute("aria-expanded", "false");
+    title.removeAttribute("class");
+    start();
+    button.click(title);
+    rerun();
+    assert.equal(button.clicks, 1);
+
+    items.append(activity(2));
+    title.setAttribute("class", "animate-shine");
+    rerun();
+    assert.equal(button.clicks, 1);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+
+    items.append(...Array.from({ length: 17 }, (_, i) => activity(i + 3)));
+    items.prepend(windowSpacer());
+    items.setAttribute("data-timeline-virtual-spacer", "");
+    rerun();
+    assert.equal(button.clicks, 1);
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+  });
+}
+
 test("an explicit open before windowing prevents native fallback collapse", () => {
   const { button, items } = bundle([activity(1), activity(2), activity(3)]);
   button.setAttribute("aria-expanded", "false");
@@ -740,6 +785,20 @@ test("windowed bundle spacers imply at least 20 rows, but not 20 non-Thoughts", 
   configure({ keepLast: 0, minRun: 20 });
   assert.equal(button.clicks, 1);
 });
+
+for (const keepLast of [0, 1]) {
+  test(`file-edit approval breaks activity runs with keepLast ${keepLast}`, () => {
+    const before = [row("thr_1:tool:1"), row("thr_1:tool:2")];
+    const approval = row("thr_1:file-edit:item1:0");
+    const after = [fileEdit(1), activity(3), row("thr_1:file-change:4")];
+    timeline([...before, approval, ...after]);
+    configure({ keepLast });
+    start();
+    assertUntouched([...before, approval]);
+    assert.equal(after[0]!.getAttribute("data-wf-label"), keepLast === 0 ? "3 steps" : "2 earlier steps");
+    assert.deepEqual(state(after), ["collapsed", "hidden", keepLast === 0 ? "hidden" : "shown"]);
+  });
+}
 
 test("BB 0.51 file-edit IDs count in top-level runs and live bundles", () => {
   const top = [fileEdit(1), activity(2), fileEdit(3)];

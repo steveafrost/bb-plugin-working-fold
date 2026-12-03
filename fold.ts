@@ -30,7 +30,7 @@ const BB_WINDOW_THRESHOLD = 20;
 const MAX_HANDLED_BUNDLES = 500;
 const WORK_SUMMARY = /^[^:]+:[^:]+:work-summary:/;
 const SINGLE_ACTIVITY =
-  /^[^:]+:(?:tool|command|file-read|search|file-edit|file-change|web-search|web-fetch|extension|plan-steps|image-view):/;
+  /^[^:]+:(?:(?:tool|command|file-read|search|file-change|web-search|web-fetch|extension|plan-steps|image-view):|file-edit:.+:file-change:\d+$)/;
 
 const HEAD = "data-wf-head";
 const HIDDEN = "data-wf-hidden";
@@ -309,6 +309,8 @@ export function startFold(signal: AbortSignal): () => void {
     const key = target.dataset.timelineRowId ?? "";
     if (expanded.has(key)) expanded.delete(key);
     else expanded.add(key);
+    const owner = target.closest(BUNDLE_LIST)?.closest(ROW);
+    if (owner instanceof HTMLElement && isLiveBundle(owner)) rememberBundle(owner.dataset.timelineRowId!);
     event.preventDefault();
     event.stopPropagation();
     if (frame !== null) cancelAnimationFrame(frame);
@@ -321,11 +323,11 @@ export function startFold(signal: AbortSignal): () => void {
   // head's own content keep bb's behavior.
   const onClick = (event: MouseEvent) => {
     if (toggleFrom(event)) return;
-    // Record an explicit open even if the bundle started closed or was below minRun.
+    // Record header clicks even when the live shimmer is paused.
     const button = event.target instanceof Element ? event.target.closest("button") : null;
     const owner = button?.closest(ROW);
-    if (button?.getAttribute("aria-expanded") === "false" &&
-        owner instanceof HTMLElement && isLiveBundle(owner) && button === summaryHeader(owner)) {
+    if (owner instanceof HTMLElement && WORK_SUMMARY.test(owner.dataset.timelineRowId ?? "") &&
+        button === summaryHeader(owner)) {
       rememberBundle(owner.dataset.timelineRowId!);
     }
   };

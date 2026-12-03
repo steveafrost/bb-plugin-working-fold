@@ -7,7 +7,7 @@ export default function workingFold(bb: BbPluginApi) {
     keepLast: {
       type: "number",
       label: "Keep last activity rows",
-      description: "Rows to leave visible at the end of a run. Set to 0 to auto-collapse live bundles.",
+      description: "Rows to leave visible at the end of a run. Set to 0 to auto-collapse qualifying live bundles once. With a positive value, Working Fold uses BB's native toggle to collapse a qualifying live bundle once when BB windows its list at 20 or more rows.",
       default: FOLD_DEFAULTS.keepLast,
       experimental_schema: z.number().int().min(FOLD_LIMITS.keepLast[0]).max(FOLD_LIMITS.keepLast[1]),
     },
