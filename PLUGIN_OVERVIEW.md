@@ -6,9 +6,9 @@ Follow the latest activity in a busy BB thread without scrolling past every tool
 
 Open **Settings → Installed plugins → Working Fold**. Changes take effect without a reload.
 
-- **Keep last activity rows:** Leave one row visible by default. Set this to zero to fold the whole run.
-- **Minimum activity rows:** Require at least three activity rows by default before a run folds.
-- **Hide Thought rows in non-windowed lists:** Off by default. Turn it on to hide Thought rows in eligible lists. Those rows do not count toward the minimum.
+- **Recent rows to keep:** Leave one row visible by default. Set this to zero to fold the whole run.
+- **Minimum rows to fold:** Require at least three activity rows by default before a run folds.
+- **Hide thought rows:** Off by default. Turn it on to hide Thought rows in eligible lists. Those rows do not count toward the minimum.
 
 ## How it works
 

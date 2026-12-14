@@ -828,3 +828,13 @@ test("missing or pending settings preserve fold config and native reopen history
   assert.equal(rows[0]!.hasAttribute(THOUGHT_HIDDEN), true);
   assert.deepEqual(state(rows), ["shown", "shown", "shown", "shown"]);
 });
+
+test("saved settings reload from typed and string values without losing zero or true", async () => {
+  const { parseFoldConfig } = await import("./config.ts");
+  const expected = { keepLast: 0, minRun: 8, hideThinking: true };
+  for (const saved of [expected, { keepLast: "0", minRun: "8", hideThinking: "true" }]) {
+    const loaded = parseFoldConfig(JSON.parse(JSON.stringify(saved)));
+    assert.deepEqual(loaded, expected);
+    assert.deepEqual(parseFoldConfig(JSON.parse(JSON.stringify(loaded))), expected);
+  }
+});
