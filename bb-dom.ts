@@ -288,13 +288,26 @@ function containsElement(ancestor: Element, el: Element): boolean {
   return false;
 }
 
-function timelineScopeForList(list: Element, root: ParentNode): Element | null {
+// BB 0.51 wraps a top-level list in two containers beside its Working...
+// indicator; BB 0.52 adds one more wrapper (relative -> contents -> column).
+// Climb up to three wrapper levels, staying inside the timeline column.
+export function timelineScopeForList(list: Element, root: ParentNode = document): Element | null {
   const parent = list.parentElement;
   if (!parent) return null;
   if ((root as Node) === parent) return parent;
-  const grandparent = parent.parentElement;
-  if (grandparent && (root as Node) !== grandparent) return grandparent;
-  return parent;
+  let scope: Element = parent;
+  for (let i = 0; i < 2; i++) {
+    const next: Element | null = scope.parentElement;
+    if (!next || (root as Node) === next) break;
+    if (
+      typeof document !== "undefined" &&
+      (next === document.body || next === document.documentElement)
+    ) {
+      break;
+    }
+    scope = next;
+  }
+  return scope;
 }
 
 function isIndicatorSite(el: Element, root: ParentNode): boolean {

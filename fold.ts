@@ -39,6 +39,7 @@ import {
   rowHasShine,
   rowIdOf,
   summaryHeader,
+  timelineScopeForList,
 } from "./bb-dom.ts";
 import type { WorkingStateResponse, WorkingStateTrailing } from "./working-state.ts";
 
@@ -463,11 +464,7 @@ function nestedRowsForLiveBundle(row: HTMLElement): HTMLElement[] {
 }
 
 function timelineContainerForList(list: Element): Element {
-  const parent = list.parentElement;
-  if (!parent || parent === document.body) return document.body;
-  const grandparent = parent.parentElement;
-  if (grandparent && grandparent !== document.body) return grandparent;
-  return parent;
+  return timelineScopeForList(list, document) ?? document.body;
 }
 
 function markerIsInsideRowList(marker: Element, scope: Element): boolean {

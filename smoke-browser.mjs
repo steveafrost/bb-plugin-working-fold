@@ -164,15 +164,21 @@ async function run() {
   items.setAttribute("data-timeline-items", "");
   list.append(items);
   flowWrap.append(list);
-  timelineContainer.append(flowWrap);
+  // BB 0.52 wraps the list as column > contents > relative > list, with the
+  // Working... indicator beside contents in the column.
+  const contents = document.createElement("div");
+  contents.append(flowWrap);
+  timelineContainer.append(contents);
   app.append(timelineContainer);
   const sidebar = document.createElement("div");
   sidebar.setAttribute("class", "sidebar");
   document.body.append(sidebar);
+  const indicatorWrap = document.createElement("div");
   const indicator = document.createElement("span");
   indicator.setAttribute("data-motion", "shine");
   indicator.textContent = "Working on the task";
-  timelineContainer.append(indicator);
+  indicatorWrap.append(indicator);
+  timelineContainer.append(indicatorWrap);
 
   const initialRows = [];
   for (let i = 0; i < 220; i++) {
@@ -191,12 +197,14 @@ async function run() {
   assert(heads.length === 1, "expected one collapsed status line, got " + heads.length);
   assert(head.getAttribute("data-wf-head") === "collapsed", "status line is not collapsed");
   assert(head.getAttribute("data-wf-label") === "Working on the task", "unexpected live label: " + head.getAttribute("data-wf-label"));
+  assert(indicatorWrap.hasAttribute("data-wf-working-hidden"), "expected BB Working... indicator hidden while live");
   assert(hiddenRows >= 200, "expected long timeline rows hidden, got " + hiddenRows);
   assert(fetchCalls.length === 1, "expected one initial state fetch, got " + fetchCalls.length);
   result.initial = {
     statusLines: heads.length,
     label: head.getAttribute("data-wf-label"),
     hiddenRows,
+    indicatorHidden: indicatorWrap.hasAttribute("data-wf-working-hidden"),
     fetchCalls: fetchCalls.length,
   };
 
@@ -263,6 +271,7 @@ async function run() {
   assert(fetchCalls.length === 2, "live-to-done should fetch once, got " + (fetchCalls.length - 1));
   assert(String(fetchCalls[1]).includes("threadId=thr_smoke"), "unexpected state URL: " + fetchCalls[1]);
   assert(doneLabel === digestText, "expected done digest label, got " + doneLabel);
+  assert(!indicatorWrap.hasAttribute("data-wf-working-hidden"), "BB Working... indicator stayed hidden after done");
   result.done = {
     label: doneLabel,
     transitionMs: Number(transitionMs.toFixed(1)),

@@ -1399,6 +1399,39 @@ async function indicatorScenario(digestFromServer: string) {
   assertUntouched([row1]);
 }
 
+test("the working indicator is found through BB 0.52's extra timeline wrapper", () => {
+  const row1 = titledRow("thr_cur_nested_indicator:file-read:f1", "Read a.ts");
+  const { list } = timeline([row1]);
+  body.children = body.children.filter((child) => child !== list);
+  const column = new FakeElement();
+  const contents = new FakeElement();
+  const relative = new FakeElement();
+  relative.append(list);
+  contents.append(relative);
+  column.append(contents);
+  body.append(column);
+  const indicator = new FakeElement("SPAN");
+  indicator.setAttribute("data-motion", "shine");
+  indicator.text = "Working...";
+  column.append(indicator);
+  const outside = new FakeElement("SPAN");
+  outside.setAttribute("data-motion", "shine");
+  outside.text = "Other pane running";
+  body.append(outside);
+  start();
+  assert.equal(row1.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(row1.getAttribute("data-wf-label"), "Working…");
+  assert.equal(indicator.hasAttribute("data-wf-working-hidden"), true);
+  assert.equal(outside.hasAttribute("data-wf-working-hidden"), false);
+  indicator.setAttribute("data-motion", "quiet");
+  rerun();
+  assert.equal(row1.getAttribute("data-wf-label"), "Explored 1 file.");
+  assert.equal(indicator.hasAttribute("data-wf-working-hidden"), false);
+  stop!();
+  stop = null;
+  assertUntouched([row1]);
+});
+
 test("live DOM working indicator beats a non-live server digest and replaces BB's line", async () => {
   await indicatorScenario("Explored 1 file.");
 });
