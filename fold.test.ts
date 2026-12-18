@@ -1278,6 +1278,7 @@ test("the working indicator supplies a short status and falls back to Working", 
   start();
   assert.equal(row1.getAttribute("data-wf-head"), "collapsed");
   assert.equal(row1.getAttribute("data-wf-label"), "Previewing the diff");
+  assert.equal(indicator.hasAttribute("data-wf-working-hidden"), true);
   indicator.text = "Working...";
   rerun();
   assert.equal(row1.getAttribute("data-wf-label"), "Working…");
@@ -1285,9 +1286,54 @@ test("the working indicator supplies a short status and falls back to Working", 
   rerun();
   assert.equal(row1.getAttribute("data-wf-head"), "collapsed");
   assert.equal(row1.getAttribute("data-wf-label"), "Explored 1 file.");
+  assert.equal(indicator.hasAttribute("data-wf-working-hidden"), false);
   stop!();
   stop = null;
   assertUntouched([row1]);
+});
+
+async function indicatorScenario(digestFromServer: string) {
+  const row1 = titledRow("thr_cur_ind_override:file-read:f1", "Read a.ts");
+  const { list } = timeline([row1]);
+  body.children = body.children.filter((child) => child !== list);
+  const timelineContainer = new FakeElement();
+  const flowWrap = new FakeElement();
+  flowWrap.append(list);
+  timelineContainer.append(flowWrap);
+  body.append(timelineContainer);
+  const indicator = new FakeElement("SPAN");
+  indicator.setAttribute("data-motion", "shine");
+  indicator.text = "Working...";
+  timelineContainer.append(indicator);
+  start({
+    fetchState: async () => ({
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: {
+          rowIds: ["thr_cur_ind_override:file-read:f1"],
+          live: false,
+          label: digestFromServer,
+          digest: digestFromServer,
+        },
+      }),
+    }),
+  });
+  await settle();
+  assert.equal(row1.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(row1.getAttribute("data-wf-label"), "Working…");
+  assert.equal(indicator.hasAttribute("data-wf-working-hidden"), true);
+  indicator.setAttribute("data-motion", "quiet");
+  rerun();
+  assert.equal(row1.getAttribute("data-wf-label"), digestFromServer);
+  assert.equal(indicator.hasAttribute("data-wf-working-hidden"), false);
+  stop!();
+  stop = null;
+  assertUntouched([row1]);
+}
+
+test("live DOM working indicator beats a non-live server digest and replaces BB's line", async () => {
+  await indicatorScenario("Explored 1 file.");
 });
 
 test("completed turn digests are written to browser storage", () => {
@@ -1374,7 +1420,7 @@ test("server trailing state supplies the live label and keeps interactive rows v
 
 test("server trailing digest overrides the DOM fallback when not live", async () => {
   const read = titledRow("thr_srv_digest:file-read:f1", "Read a.ts");
-  const tool = titledRow("thr_srv_digest:tool:t1", "Ran tool: bash", "shine");
+  const tool = titledRow("thr_srv_digest:tool:t1", "Ran tool: bash");
   const fetcher = async () => ({
     ok: true,
     json: async () => ({

@@ -73,3 +73,8 @@
   color: inherit;
   vertical-align: middle;
 }
+
+/* While our single line is live, it replaces BB's separate Working... row. */
+[data-wf-working-hidden] {
+  display: none !important;
+}

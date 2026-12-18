@@ -532,7 +532,15 @@ function markerIsInsideRowList(marker: Element, scope: Element): boolean {
   return false;
 }
 
-function workingIndicatorInfo(list: Element): { text: string; live: boolean } | null {
+function workingIndicatorRoot(marker: HTMLElement, scope: Element): HTMLElement | null {
+  let current: HTMLElement | null = marker;
+  while (current && current.parentElement && current.parentElement !== scope) {
+    current = current.parentElement;
+  }
+  return current && current.parentElement === scope ? current : null;
+}
+
+function workingIndicatorInfo(list: Element): { text: string; live: boolean; element: HTMLElement } | null {
   try {
     const scope = timelineContainerForList(list);
     const markers = scope.querySelectorAll(
@@ -544,7 +552,11 @@ function workingIndicatorInfo(list: Element): { text: string; live: boolean } | 
       const text = normalizeTitleText(textOf(marker));
       if (text.length === 0 || text.length > 100) continue;
       if (!/[A-Za-z\p{L}]/u.test(text)) continue;
-      return { text, live: true };
+      return {
+        text,
+        live: true,
+        element: workingIndicatorRoot(marker, scope) ?? marker,
+      };
     }
   } catch {
     // Ignore environments without the selector surface.
@@ -984,12 +996,13 @@ interface RegionOutcome {
   cacheKey: string | null;
   digest: string;
   allRows: Set<HTMLElement>;
+  indicator: HTMLElement | null;
 }
 
 function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<string>, list: Element): RegionOutcome {
   const { topRows, activityRows, interactiveRows, head } = analysis;
   if (!head) {
-    return { live: false, label: "", shouldHandle: false, threadId: null, cacheKey: null, digest: "", allRows: new Set() };
+    return { live: false, label: "", shouldHandle: false, threadId: null, cacheKey: null, digest: "", allRows: new Set(), indicator: null };
   }
   const threadId = regionThreadId(topRows);
   const stem = regionTurnStem(topRows);
@@ -1086,6 +1099,7 @@ function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<
     cacheKey,
     digest,
     allRows,
+    indicator: indicator?.element ?? null,
   };
 }
 
@@ -1107,6 +1121,7 @@ export function startFold(
   };
   let marked = new Set<HTMLElement>();
   let hiddenThoughts = new Set<HTMLElement>();
+  let hiddenIndicators = new Set<HTMLElement>();
   const observedLiveThreads = new Set<string>();
   const turnDigestState = new Map<HTMLElement, { button: HTMLElement | null; original: HTMLElement | null }>();
   let frame: number | null = null;
@@ -1322,6 +1337,7 @@ export function startFold(
     frame = null;
     const next = new Set<HTMLElement>();
     const nextThoughts = new Set<HTMLElement>();
+    const nextHiddenIndicators = new Set<HTMLElement>();
     const nativeToggles: HTMLButtonElement[] = [];
     const regionAllRows = new Set<HTMLElement>();
     const regionTopRowsByList = new Map<Element, Set<HTMLElement>>();
@@ -1398,13 +1414,25 @@ export function startFold(
           const trailing = matchingServer.trailing;
           const usable =
             trailing.live || trailing.digest.length > 0 || trailing.label.length > 0;
-          if (usable) {
+          if (outcome.live || trailing.live) {
+            // The DOM working indicator proves the thread is active even when
+            // the last raw row is complete (for example while child threads
+            // run). Keep that live line instead of showing an interim digest.
+            const liveLabel = trailing.live
+              ? trailing.label || outcome.label || "Working…"
+              : outcome.label || trailing.label || "Working…";
             outcome = {
               ...outcome,
-              live: trailing.live,
-              label: trailing.live
-                ? trailing.label || "Working…"
-                : trailing.label || trailing.digest,
+              live: true,
+              label: liveLabel,
+              digest: trailing.digest || outcome.digest,
+              shouldHandle: true,
+            };
+          } else if (usable) {
+            outcome = {
+              ...outcome,
+              live: false,
+              label: trailing.label || trailing.digest,
               digest: trailing.digest || outcome.digest,
               shouldHandle: true,
             };
@@ -1415,6 +1443,7 @@ export function startFold(
         if (outcome.shouldHandle && analysis.head) {
           regionTopRowsByList.set(list, new Set(lastRun));
           for (const row of outcome.allRows) regionAllRows.add(row);
+          if (outcome.live && outcome.indicator) nextHiddenIndicators.add(outcome.indicator);
           if (outcome.live && outcome.threadId) observedLiveThreads.add(outcome.threadId);
           if (outcome.cacheKey && outcome.digest.length > 0) saveDigest(outcome.cacheKey, outcome.digest);
 
@@ -1513,6 +1542,9 @@ export function startFold(
     for (const el of hiddenThoughts) if (!nextThoughts.has(el)) el.removeAttribute(THINKING_HIDDEN);
     for (const el of nextThoughts) if (!el.hasAttribute(THINKING_HIDDEN)) el.setAttribute(THINKING_HIDDEN, "");
     hiddenThoughts = nextThoughts;
+    for (const el of hiddenIndicators) if (!nextHiddenIndicators.has(el)) el.removeAttribute("data-wf-working-hidden");
+    for (const el of nextHiddenIndicators) if (!el.hasAttribute("data-wf-working-hidden")) el.setAttribute("data-wf-working-hidden", "");
+    hiddenIndicators = nextHiddenIndicators;
     compensateVirtualGaps();
     for (const button of nativeToggles) {
       if (button.isConnected && button.getAttribute("aria-expanded") === "true") button.click();
@@ -1642,6 +1674,8 @@ export function startFold(
     for (const row of Array.from(turnDigestState.keys())) releaseTurnDigest(row);
     for (const el of hiddenThoughts) el.removeAttribute(THINKING_HIDDEN);
     hiddenThoughts.clear();
+    for (const el of hiddenIndicators) el.removeAttribute("data-wf-working-hidden");
+    hiddenIndicators.clear();
     observedLiveThreads.clear();
     expanded.clear();
     handledBundles.clear();
