@@ -1037,7 +1037,7 @@ test("live current region shows one updating status line and cleans up", () => {
 
   items.append(tool);
   rerun();
-  assert.equal(reasoning.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(reasoning.getAttribute("data-wf-label"), "Running tool: bash");
   assert.equal(tool.hasAttribute("data-wf-hidden"), true);
   assert.equal(tool.hasAttribute("data-wf-head"), false);
 
@@ -1124,7 +1124,7 @@ test("a flow-windowed top-level list collapses its trailing current region", () 
   const { items } = timeline([spacer, done, pending], { windowed: true });
   start();
   assert.equal(done.getAttribute("data-wf-head"), "collapsed");
-  assert.equal(done.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(done.getAttribute("data-wf-label"), "Running tool: bash");
   assert.equal(pending.hasAttribute("data-wf-hidden"), true);
   assert.equal(spacer.hasAttribute("data-wf-hidden"), false);
   assert.deepEqual(spacer.style, {});
@@ -1180,7 +1180,7 @@ test("interactive rows stay visible inside the current region", () => {
   question.children[0]!.removeAttribute("data-motion");
   question.children[0]!.removeAttribute("class");
   rerun();
-  assert.equal(command.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(command.getAttribute("data-wf-label"), "Running command: make");
 
   command.children[0]!.text = "Ran command: make";
   command.children[0]!.removeAttribute("data-motion");
@@ -1216,7 +1216,7 @@ test("completed turn row gets the cached digest and keeps its own toggle", () =>
   const { items } = timeline([summary.owner]);
   start();
   assert.equal(summary.owner.getAttribute("data-wf-head"), "collapsed");
-  assert.equal(summary.owner.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(summary.owner.getAttribute("data-wf-label"), "Running 1 tool");
 
   items.children = [];
   const turn = completedTurn("thr_cur_turn:t1:turn", "Worked for 2m 13s");
@@ -1610,7 +1610,7 @@ test("state fetch failure keeps the DOM fallback and stopping aborts a pending f
   start({ fetchState: async () => Promise.reject(new Error("offline")) });
   await settle();
   assert.equal(live.getAttribute("data-wf-head"), "collapsed");
-  assert.equal(live.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(live.getAttribute("data-wf-label"), "Running tool: bash");
   stop!();
   stop = null;
 
@@ -1658,7 +1658,7 @@ test("live repeated applies and row additions do not refetch", async () => {
   start({ fetchState: fetcher, pollIntervalMs: 10 });
   await settle();
   assert.equal(calls.length, 1);
-  assert.equal(first.getAttribute("data-wf-label"), "Server live 1");
+  assert.equal(first.getAttribute("data-wf-label"), "Running tool: bash");
 
   for (let i = 0; i < 8; i++) {
     const next = titledRow(`thr_srv_sig:tool:t${i + 2}`, "Running tool: less", "shine");
@@ -1669,7 +1669,7 @@ test("live repeated applies and row additions do not refetch", async () => {
   rerun();
   await wait(40);
   assert.equal(calls.length, 1);
-  assert.equal(first.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(first.getAttribute("data-wf-label"), "Running tool: less");
   stop!();
   stop = null;
 });
@@ -1729,14 +1729,15 @@ test("live-to-not-live transition with unchanged signature fetches once", async 
       }),
     };
   };
-  const tool = titledRow("thr_srv_transition:tool:t1", "Ran tool: bash", "shine");
+  const tool = titledRow("thr_srv_transition:tool:t1", "Running tool: bash", "shine");
   timeline([tool]);
   start({ fetchState: fetcher, pollIntervalMs: 1000 });
   await settle();
   assert.equal(calls, 1);
-  assert.equal(tool.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(tool.getAttribute("data-wf-label"), "Running tool: bash");
 
   const marker = tool.children[0]!;
+  marker.text = "Ran tool: bash";
   marker.removeAttribute("data-motion");
   marker.removeAttribute("class");
   rerun();
@@ -1855,6 +1856,19 @@ test("observer ignores unrelated DOM and content mutations", () => {
     mutation([{ type: "childList", target: side, addedNodes: [junk], removedNodes: [] }]),
     false,
   );
+  const streaming = titledRow("thr_filter:assistant:1", "Writing the answer", "shine");
+  row1.parentElement?.append(streaming);
+  const textChunk = new FakeElement("SPAN");
+  textChunk.text = " more text";
+  streaming.append(textChunk);
+  assert.equal(
+    mutation([{ type: "childList", target: streaming, addedNodes: [textChunk], removedNodes: [] }]),
+    false,
+  );
+  assert.equal(
+    mutation([{ type: "characterData", target: textChunk }]),
+    false,
+  );
   assert.equal(frames.size, 0);
   stop!();
   stop = null;
@@ -1951,6 +1965,84 @@ test("observer schedules for timeline list, row, spacer, divider, marker, and co
   stop = null;
 });
 
+test("live status tracks row title and indicator text changes", () => {
+  const live = titledRow("thr_live_text:tool:t1", "Running tool: bash", "shine");
+  const indicator = new FakeElement("SPAN");
+  indicator.setAttribute("data-motion", "shine");
+  indicator.text = "Inspecting";
+  body.append(indicator);
+  timeline([live]);
+  start();
+  assert.equal(live.getAttribute("data-wf-label"), "Running tool: bash");
+
+  live.children[0]!.text = "Running command: make";
+  assert.equal(
+    mutation([{ type: "characterData", target: live.children[0]! }]),
+    true,
+  );
+  flush();
+  assert.equal(live.getAttribute("data-wf-label"), "Running command: make");
+
+  const oldTitle = live.children[0]!;
+  const newTitle = new FakeElement("SPAN");
+  newTitle.text = "Running tool: grep";
+  newTitle.setAttribute("data-motion", "shine");
+  newTitle.parentElement = live;
+  live.children = [newTitle];
+  assert.equal(
+    mutation([{ type: "childList", target: live, addedNodes: [newTitle], removedNodes: [oldTitle] }]),
+    true,
+  );
+  flush();
+  assert.equal(live.getAttribute("data-wf-label"), "Running tool: grep");
+
+  // Once work completes, an external indicator supplies the live line and
+  // its text changes are tracked too.
+  newTitle.text = "Ran tool: grep";
+  newTitle.removeAttribute("data-motion");
+  newTitle.removeAttribute("class");
+  rerun();
+  assert.equal(live.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(live.getAttribute("data-wf-label"), "Inspecting");
+
+  indicator.text = "Reviewing changes";
+  assert.equal(
+    mutation([{ type: "characterData", target: indicator }]),
+    true,
+  );
+  flush();
+  assert.equal(live.getAttribute("data-wf-label"), "Reviewing changes");
+  stop!();
+  stop = null;
+});
+
+test("visibility changes pulse the scroll content layout sync class", () => {
+  const scrollRoot = new FakeElement("DIV");
+  scrollRoot.setAttribute("data-scroll-attached", "");
+  body.append(scrollRoot);
+  const children = [activity(1), activity(2), activity(3)];
+  const list = new FakeElement("DIV");
+  list.setAttribute("data-timeline-row-list", "top-level");
+  const items = new FakeElement("DIV");
+  items.setAttribute("data-timeline-items", "");
+  items.append(...children);
+  list.append(items);
+  scrollRoot.append(list);
+
+  start();
+  assert.equal(scrollRoot.classList.contains("working-fold-layout-sync"), true);
+  assert.equal(
+    mutation([{ type: "attributes", target: scrollRoot, attributeName: "class", oldValue: null }]),
+    false,
+  );
+
+  click(children[0]!);
+  assert.equal(scrollRoot.classList.contains("working-fold-layout-sync"), false);
+  stop!();
+  stop = null;
+  assert.equal(scrollRoot.classList.contains("working-fold-layout-sync"), false);
+});
+
 test("thread pane removal clears fold marks", () => {
   const rows = [activity(1), activity(2), activity(3), activity(4)];
   const { list } = timeline(rows);
@@ -1970,7 +2062,7 @@ test("thread pane removal clears fold marks", () => {
   stop = null;
 });
 
-test("perf: live applies avoid digest/title parsing, gap measurement, and refetch", async () => {
+test("perf: live applies read only the latest title, skip digest parsing, gap measurement, and refetch", async () => {
   const calls: string[] = [];
   const fetcher = async (url: string) => {
     calls.push(url);
@@ -2011,7 +2103,7 @@ test("perf: live applies avoid digest/title parsing, gap measurement, and refetc
     start({ fetchState: fetcher, pollIntervalMs: 5 });
     await settle();
     assert.equal(calls.length, 1);
-    assert.equal(titleReads, 0);
+    assert.ok(titleReads <= 2, `titleReads=${titleReads}`);
     assert.equal(rectCalls, 0);
 
     for (let i = 0; i < 200; i++) {
@@ -2033,9 +2125,10 @@ test("perf: live applies avoid digest/title parsing, gap measurement, and refetc
       );
     }
     assert.equal(frames.size, 1);
+    const readsBefore = titleReads;
     flush();
     assert.equal(calls.length, 1);
-    assert.equal(titleReads, 0);
+    assert.ok(titleReads - readsBefore <= 1, `new titleReads=${titleReads - readsBefore}`);
     assert.equal(rectCalls, 0);
     await wait(20);
     assert.equal(calls.length, 1);

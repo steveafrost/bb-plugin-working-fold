@@ -10,9 +10,11 @@ expand or collapse it.
 The trailing work region at the top level (after the last conversation row or
 completed turn row) collapses to one expandable line at its first activity row.
 
-- While the turn is live, the line follows the current activity: “Thinking…”, a
-  short thinking status line from BB, “Calling tools…”, “Waiting for you…”, or
-  “Working…”. It updates in place as rows change.
+- While the turn is live, the line follows the newest pending action and updates
+  as that action or its title changes. It uses BB’s title when useful, such as
+  “Running command: npm test”, and otherwise a short fallback (“Running tool…”,
+  “Thinking…”, “Waiting for you…”, or “Working…”). Long action titles truncate
+  to one line.
 - Rows that ask for input (`question`, `approval`, `form`, `workflow`) stay
   visible inside the region and are never hidden.
 - When the turn is no longer live, the line shows a short digest of the whole
@@ -35,7 +37,9 @@ does not fetch while the DOM is live except for a request already in flight. A
 small fallback timer runs only when the server reports a live turn while the DOM
 shows no live evidence. DOM-derived digests and the browser digest cache remain
 as an offline fallback if that request fails. The working indicator is read only
-from this timeline’s container, not other panes.
+from this timeline’s container, not other panes. Each pass that changes timeline
+height pulses a class on BB’s scroll content so BB’s scroll position keeper
+remeasures the bottom anchor with the new height.
 
 Completed turn rows loaded beyond the latest timeline page include their missing
 row IDs in a `turnIds=` query parameter. The route resolves them from older
@@ -84,7 +88,7 @@ Recheck that adapter after BB upgrades.
 
 `npm run smoke:browser` builds a local fixture that runs the compiled content
 script in a real headless browser through `bb browser-automation`. It checks one
-collapsed live line over 200+ rows, unrelated mutations not scheduling applies,
-live row additions not refetching, and the live-to-done digest transition, and
-reports apply counts and timings. It skips only when `bb` or its browser is
-absent.
+collapsed live line over 200+ rows, live action title updates, unrelated
+mutations not scheduling applies, live row additions not refetching, the scroll
+content layout pulse, and the live-to-done digest transition, and reports apply
+counts and timings. It skips only when `bb` or its browser is absent.

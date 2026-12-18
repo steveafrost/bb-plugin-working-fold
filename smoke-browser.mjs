@@ -169,7 +169,10 @@ async function run() {
   const contents = document.createElement("div");
   contents.append(flowWrap);
   timelineContainer.append(contents);
-  app.append(timelineContainer);
+  const scrollRoot = document.createElement("div");
+  scrollRoot.setAttribute("data-scroll-attached", "");
+  scrollRoot.append(timelineContainer);
+  app.append(scrollRoot);
   const sidebar = document.createElement("div");
   sidebar.setAttribute("class", "sidebar");
   document.body.append(sidebar);
@@ -200,6 +203,7 @@ async function run() {
   assert(indicatorWrap.hasAttribute("data-wf-working-hidden"), "expected BB Working... indicator hidden while live");
   assert(hiddenRows >= 200, "expected long timeline rows hidden, got " + hiddenRows);
   assert(fetchCalls.length === 1, "expected one initial state fetch, got " + fetchCalls.length);
+  assert(scrollRoot.classList.contains("working-fold-layout-sync"), "expected a layout sync pulse on scroll content");
   result.initial = {
     statusLines: heads.length,
     label: head.getAttribute("data-wf-label"),
@@ -207,6 +211,28 @@ async function run() {
     indicatorHidden: indicatorWrap.hasAttribute("data-wf-working-hidden"),
     fetchCalls: fetchCalls.length,
   };
+
+  const pending = makeRow("thr_smoke:command:pending", "Running command: npm test");
+  const pendingTitle = pending.querySelector("span");
+  pendingTitle.setAttribute("data-motion", "shine");
+  pendingTitle.setAttribute("class", "bb-motion-shine");
+  items.append(pending);
+  await wait(80);
+  assert(head.getAttribute("data-wf-label") === "Running command: npm test", "expected the pending action title, got " + head.getAttribute("data-wf-label"));
+  pendingTitle.textContent = "Running command: npm run build";
+  await wait(80);
+  assert(head.getAttribute("data-wf-label") === "Running command: npm run build", "expected updated action title, got " + head.getAttribute("data-wf-label"));
+  result.liveAction = {
+    initial: "Running command: npm test",
+    updated: head.getAttribute("data-wf-label"),
+  };
+  pendingTitle.textContent = "Ran command: npm test";
+  pendingTitle.removeAttribute("data-motion");
+  pendingTitle.removeAttribute("class");
+  await wait(80);
+  assert(head.getAttribute("data-wf-label") === "Working on the task", "expected live fallback label after action finished, got " + head.getAttribute("data-wf-label"));
+  pending.remove();
+  await wait(80);
 
   applyStats.count = 0;
   applyStats.durations = [];
@@ -407,6 +433,9 @@ console.log("WF_RESULT:" + raw);
       console.log(`smoke:browser passed against ${hostId}`);
       console.log(
         `  initial: ${result.initial.statusLines} status line, ${result.initial.hiddenRows} hidden rows, ${result.initial.fetchCalls} fetch`,
+      );
+      console.log(
+        `  live action: "${result.liveAction.initial}" -> "${result.liveAction.updated}"`,
       );
       console.log(
         `  unrelated: ${result.unrelatedMutations.mutations} mutations -> ${result.unrelatedMutations.applies} applies, ${result.unrelatedMutations.fetchCalls} fetch`,

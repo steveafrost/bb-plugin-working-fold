@@ -29,6 +29,8 @@ export const BB_DOM = {
   subtleTextClass: "text-subtle-foreground",
   liveButtonClass: "text-foreground",
   expandedAttribute: "aria-expanded",
+  scrollContentAttribute: "data-scroll-attached",
+  layoutSyncClass: "working-fold-layout-sync",
 } as const;
 
 export const BB_MUTATION_ATTRIBUTE_FILTER = [
@@ -279,6 +281,46 @@ function hasShineDescendant(el: Element): boolean {
   return false;
 }
 
+function elementOfNode(value: unknown): Element | null {
+  if (isElementLike(value)) return value;
+  if (value && typeof value === "object") {
+    const parent = (value as { parentElement?: unknown }).parentElement;
+    if (isElementLike(parent)) return parent;
+  }
+  return null;
+}
+
+function rowForElement(el: Element): Element | null {
+  let current: Element | null = el;
+  while (current) {
+    if (current.hasAttribute(BB_DOM.rowIdAttribute)) return current;
+    current = current.parentElement;
+  }
+  return null;
+}
+
+function hasShineAncestor(el: Element): boolean {
+  let current: Element | null = el;
+  while (current) {
+    if (isShineMarker(current)) return true;
+    current = current.parentElement;
+  }
+  return false;
+}
+
+// A live activity row's own title/status can change while its marker stays
+// on. Text changes in completed rows and streaming assistant prose do not
+// affect the live label.
+function isLiveTextMutationTarget(el: Element, root: ParentNode): boolean {
+  const row = rowForElement(el);
+  if (row) {
+    if (!isRegionActivityRow(row) && !isInteractiveRow(row)) return false;
+    return rowHasShine(row);
+  }
+  if (hasShineAncestor(el)) return true;
+  return isIndicatorSite(el, root);
+}
+
 function containsElement(ancestor: Element, el: Element): boolean {
   let current: Element | null = el;
   while (current) {
@@ -387,20 +429,21 @@ export function isTimelineRelevantMutation(
   root: ParentNode = document,
 ): boolean {
   if (!record) return false;
+  if (record.type === "characterData") {
+    const target = elementOfNode(record.target);
+    return target !== null && isLiveTextMutationTarget(target, root);
+  }
   if (record.type === "childList") {
     for (const node of [
       ...childNodesOf(record.addedNodes),
       ...childNodesOf(record.removedNodes),
     ]) {
       if (containsContractElement(node)) return true;
+      const element = elementOfNode(node);
+      if (element && isLiveTextMutationTarget(element, root)) return true;
     }
-    const target = record.target;
-    if (
-      isElementLike(target) &&
-      (isShineMarker(target) || isIndicatorSite(target, root))
-    ) {
-      return true;
-    }
+    const target = elementOfNode(record.target);
+    if (target && isLiveTextMutationTarget(target, root)) return true;
     return false;
   }
   if (record.type === "attributes") {

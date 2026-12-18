@@ -144,6 +144,27 @@ const HIDDEN = "data-wf-hidden";
 const LABEL = "data-wf-label";
 
 const THINKING_HIDDEN = "data-wf-thinking-hidden";
+const LAYOUT_ATTRIBUTES = new Set([HEAD, HIDDEN, LABEL, THINKING_HIDDEN, "data-wf-working-hidden"]);
+const MAX_LIVE_ACTION_LENGTH = 72;
+const GENERIC_WORK_ACTION = /^(?:Running|Working|Calling(?:\s+(?:tools?|a tool))?|In progress|Busy)(?:\s*[.…]*)?$/iu;
+const WORK_ACTION_FALLBACKS: Record<string, string> = {
+  command: "Running command…",
+  tool: "Running tool…",
+  "file-read": "Reading files…",
+  search: "Searching…",
+  "file-change": "Editing files…",
+  "file-edit": "Editing files…",
+  "web-search": "Searching the web…",
+  "web-fetch": "Fetching page…",
+  delegation: "Running subagent…",
+  "plan-steps": "Updating plan…",
+  extension: "Running plugin step…",
+  "image-generation": "Generating image…",
+  "image-view": "Viewing image…",
+  workflow: "Running workflow…",
+  background: "Running in background…",
+  "background-command": "Running in background…",
+};
 
 let config = FOLD_DEFAULTS;
 const configListeners = new Set<(next: FoldOptions) => void>();
@@ -161,6 +182,28 @@ export function setFoldConfig(values: Record<string, unknown>): void {
 
 function isRow(el: Element): el is HTMLElement {
   return el instanceof HTMLElement && el.hasAttribute(ROW_ID);
+}
+
+function scrollContentFor(el: Element): HTMLElement | null {
+  let current = el.parentElement;
+  while (current) {
+    if (current.hasAttribute(BB_DOM.scrollContentAttribute) && current instanceof HTMLElement) {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+// Toggle a class on the scroll content so BB's ScrollPositionKeeper captures
+// the current bottom-anchor reading before this pass changes timeline height.
+function toggleLayoutSyncClass(root: HTMLElement): void {
+  const name = BB_DOM.layoutSyncClass;
+  const tokens = (root.getAttribute("class") ?? "").split(/\s+/u).filter(Boolean);
+  const index = tokens.indexOf(name);
+  if (index >= 0) tokens.splice(index, 1);
+  else tokens.push(name);
+  root.setAttribute("class", tokens.join(" "));
 }
 
 /** A windowed container whose rows are in normal flow (bb 0.50 and later). */
@@ -336,7 +379,8 @@ function forgetDigest(key: string): void {
 
 function textOf(el: Element): string {
   const candidate = el as unknown as { textContent?: unknown; text?: unknown };
-  if (typeof candidate.textContent === "string") return candidate.textContent;
+  const content = candidate.textContent;
+  if (typeof content === "string") return content;
   if (typeof candidate.text === "string" && el.children.length === 0) return candidate.text;
   let out = "";
   for (const child of Array.from(el.children)) out += textOf(child);
@@ -878,6 +922,25 @@ function shortThinkingStatus(candidates: string[]): string | null {
   return null;
 }
 
+// The live line names the newest pending action when BB's title has useful
+// detail (for example "Running command: make"), and otherwise uses a short
+// label for that action's kind. Old titles such as "Ran tool: bash" do not
+// win over a live marker.
+function liveWorkActionLabel(row: HTMLElement): string {
+  const title = normalizeTitleText(rowTitleText(row)).replace(/\.\.\.$/u, "…");
+  if (
+    title.length > 0 &&
+    !GENERIC_WORK_ACTION.test(title) &&
+    !/^Ran\b/iu.test(title) &&
+    !/^Thought\b/iu.test(title)
+  ) {
+    if (title.length <= MAX_LIVE_ACTION_LENGTH) return title;
+    return `${title.slice(0, MAX_LIVE_ACTION_LENGTH - 1).trimEnd()}…`;
+  }
+  const parsed = parseRowId(rowIdOf(row));
+  return (parsed && WORK_ACTION_FALLBACKS[parsed.kind]) || "Calling tools…";
+}
+
 interface RegionAnalysis {
   topRows: HTMLElement[];
   activityRows: HTMLElement[];
@@ -973,6 +1036,7 @@ function analyzeRegionStatus(
   let pendingReasoning = false;
   let pendingWork = false;
   let lastPending: PendingKind | null = null;
+  let latestPendingRow: HTMLElement | null = null;
   let pendingReasoningRow: HTMLElement | null = null;
   let pendingReasoningText = "";
   let sawQualifyingLiveBundle = false;
@@ -988,6 +1052,7 @@ function analyzeRegionStatus(
       pendingWork = true;
     }
     lastPending = kind;
+    latestPendingRow = row;
   };
 
   // Text-only pending fallback is bounded to the newest candidates. Title
@@ -1065,7 +1130,7 @@ function analyzeRegionStatus(
     if (pendingInteractive) {
       label = "Waiting for you…";
     } else if (lastPending === "work") {
-      label = "Calling tools…";
+      label = latestPendingRow ? liveWorkActionLabel(latestPendingRow) : "Calling tools…";
     } else if (lastPending === "reasoning" || pendingReasoning) {
       const thinkingText =
         pendingReasoningText || (pendingReasoningRow ? rowTitleText(pendingReasoningRow) : "");
@@ -1138,6 +1203,7 @@ export function startFold(
   let frame: number | null = null;
   let disposed = false;
   let gapsDirty = false;
+  let layoutDirty = false;
   let contractReady = false;
   let contractDiagnosticLogged = false;
   const stateFetcher = options.fetchState ?? defaultStateFetcher;
@@ -1148,12 +1214,14 @@ export function startFold(
     if (el.getAttribute(name) === value) return false;
     el.setAttribute(name, value);
     if (name === HEAD || name === HIDDEN) gapsDirty = true;
+    if (LAYOUT_ATTRIBUTES.has(name)) layoutDirty = true;
     return true;
   };
   const removeAttr = (el: HTMLElement, name: string): boolean => {
     if (!el.hasAttribute(name)) return false;
     el.removeAttribute(name);
     if (name === HEAD || name === HIDDEN) gapsDirty = true;
+    if (LAYOUT_ATTRIBUTES.has(name)) layoutDirty = true;
     return true;
   };
 
@@ -1423,11 +1491,14 @@ export function startFold(
     const regionTopRowsByList = new Map<Element, Set<HTMLElement>>();
     const nextTurnRows = new Set<HTMLElement>();
     const visibleThreads = new Map<string, { signature: string; domLive: boolean; turnIds: string[] }>();
+    const scrollRoots = new Set<HTMLElement>();
 
     // The live or just-finished turn is the trailing work region at the top
     // level: rows after the last conversation/completed turn row, including
     // interactive rows and the contents of live bundles.
     for (const list of Array.from(document.querySelectorAll(TOP_LEVEL_LIST))) {
+      const scrollRoot = scrollContentFor(list);
+      if (scrollRoot) scrollRoots.add(scrollRoot);
       const containers = rowContainers(list);
       const topRows: HTMLElement[] = [];
       let current: HTMLElement[] = [];
@@ -1502,9 +1573,11 @@ export function startFold(
             // The DOM working indicator proves the thread is active even when
             // the last raw row is complete (for example while child threads
             // run). Keep that live line instead of showing an interim digest.
-            const liveLabel = trailing.live
-              ? trailing.label || outcome.label || "Working…"
-              : outcome.label || trailing.label || "Working…";
+            // Prefer the DOM label because it names the latest action; the
+            // server label is a generic fallback when the DOM has no live row.
+            const liveLabel = outcome.live
+              ? outcome.label || trailing.label || "Working…"
+              : trailing.label || outcome.label || "Working…";
             outcome = {
               ...outcome,
               live: true,
@@ -1655,6 +1728,10 @@ export function startFold(
     for (const button of nativeToggles) {
       if (button.isConnected && button.getAttribute(EXPANDED) === "true") button.click();
     }
+    if (layoutDirty) {
+      layoutDirty = false;
+      for (const root of scrollRoots) toggleLayoutSyncClass(root);
+    }
     syncFetches(visibleThreads);
   };
 
@@ -1797,6 +1874,16 @@ export function startFold(
     hiddenThoughts.clear();
     for (const el of hiddenIndicators) el.removeAttribute("data-wf-working-hidden");
     hiddenIndicators.clear();
+    for (const root of Array.from(document.querySelectorAll(`[${BB_DOM.scrollContentAttribute}]`))) {
+      if (root instanceof HTMLElement) {
+        const tokens = (root.getAttribute("class") ?? "").split(/\s+/u).filter(Boolean);
+        const index = tokens.indexOf(BB_DOM.layoutSyncClass);
+        if (index >= 0) {
+          tokens.splice(index, 1);
+          root.setAttribute("class", tokens.join(" "));
+        }
+      }
+    }
     observedLiveThreads.clear();
     expanded.clear();
     handledBundles.clear();
