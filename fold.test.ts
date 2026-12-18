@@ -111,12 +111,21 @@ class FakeButton extends FakeElement {
 
 type Listener = (event: { target: FakeElement; key?: string; preventDefault(): void; stopPropagation(): void }) => void;
 
+interface FakeMutationRecord {
+  type: string;
+  target: FakeElement;
+  attributeName?: string;
+  oldValue?: string | null;
+  addedNodes?: FakeElement[];
+  removedNodes?: FakeElement[];
+}
+
 let body: FakeElement;
 let frames: Map<number, () => void>;
 let nextFrame: number;
 let listeners: Map<string, Listener>;
-let observed: { attributeFilter?: string[] } | null;
-let onMutation: () => void;
+let observed: { attributeFilter?: string[]; attributeOldValue?: boolean } | null;
+let onMutation: (records?: FakeMutationRecord[]) => void;
 let disconnected: boolean;
 let startFold: typeof import("./fold.ts").startFold;
 let setFoldConfig: typeof import("./fold.ts").setFoldConfig;
@@ -142,10 +151,12 @@ beforeEach(async () => {
       removeEventListener: (type: string) => listeners.delete(type),
     },
     MutationObserver: class {
-      constructor(callback: () => void) {
-        onMutation = callback;
+      constructor(callback: (records: FakeMutationRecord[]) => void) {
+        onMutation = (
+          records = [{ type: "attributes", attributeName: "data-timeline-row-id", oldValue: null, target: body }],
+        ) => callback(records);
       }
-      observe(_: unknown, options: { attributeFilter?: string[] }) {
+      observe(_: unknown, options: { attributeFilter?: string[]; attributeOldValue?: boolean }) {
         observed = options;
       }
       disconnect() {
@@ -167,9 +178,13 @@ function start(options?: Parameters<typeof startFold>[1]) {
   flush();
 }
 /** Deliver a mutation to the observer and run the pass it schedules. */
-function rerun() {
-  onMutation();
+function rerun(records?: FakeMutationRecord[]) {
+  onMutation(records);
   flush();
+}
+function mutation(records: FakeMutationRecord[]): boolean {
+  onMutation(records);
+  return frames.size > 0;
 }
 function flush() {
   const pending = [...frames.values()];
@@ -1179,6 +1194,21 @@ test("interactive rows stay visible inside the current region", () => {
 });
 
 test("completed turn row gets the cached digest and keeps its own toggle", () => {
+  const store = new Map<string, string>([
+    ["working-fold:turn-digests:v1", JSON.stringify({ "thr_cur_turn:t1": "Ran 1 tool." })],
+  ]);
+  const fakeStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: fakeStorage });
+  try {
   const summary = liveSummary(
     "thr_cur_turn:t1:work-summary:thr_cur_turn:tool:c1",
     "Running 1 tool",
@@ -1242,16 +1272,53 @@ test("completed turn row gets the cached digest and keeps its own toggle", () =>
   }
   assert.equal(turn.button.getAttribute("aria-expanded"), "true");
   assert.equal(replacement.button.getAttribute("aria-expanded"), "false");
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
 });
 
-test("completed turn row falls back to a live region digest without a summary id", () => {
+test("live-to-done completed turn row triggers one fetch and displays the digest", async () => {
+  const calls: string[] = [];
+  let requests = 0;
+  const fetcher = async (url: string) => {
+    calls.push(url);
+    requests++;
+    if (requests === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          turns: {},
+          trailing: {
+            rowIds: ["thr_cur_fallback:tool:call_1"],
+            live: true,
+            label: "Calling tools…",
+            digest: "Ran 1 tool.",
+          },
+        }),
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        turns: { "thr_cur_fallback:t9:turn": "Ran 1 tool." },
+        trailing: { rowIds: [], live: false, label: "", digest: "" },
+      }),
+    };
+  };
   const live = titledRow("thr_cur_fallback:tool:call_1", "Running tool: bash", "shine");
   const { items } = timeline([live]);
-  start();
+  start({ fetchState: fetcher, pollIntervalMs: 1000 });
+  await settle();
+  assert.equal(calls.length, 1);
+  calls.length = 0;
+
   items.children = [];
   const turn = completedTurn("thr_cur_fallback:t9:turn", "Worked for 3s");
   items.append(turn.el);
   rerun();
+  await settle();
+  assert.equal(calls.length, 1);
   assert.equal(turn.el.getAttribute("data-wf-label"), "Ran 1 tool.");
   assert.equal(turn.button.getAttribute("data-wf-turn-label"), "Ran 1 tool.");
   stop!();
@@ -1350,11 +1417,11 @@ test("completed turn digests are written to browser storage", () => {
   const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: fakeStorage });
   try {
-    const summary = liveSummary(
+    const summary = titledRow(
       "thr_cur_storage:t1:work-summary:thr_cur_storage:tool:c1",
-      "Running 1 tool",
+      "Ran 1 tool.",
     );
-    timeline([summary.owner]);
+    timeline([summary]);
     start();
     const raw = [...store.values()].join("\n");
     assert.ok(raw.includes("thr_cur_storage:t1"));
@@ -1536,8 +1603,120 @@ test("state fetch failure keeps the DOM fallback and stopping aborts a pending f
   assert.equal(pendingSignal!.aborted, true);
 });
 
-test("DOM signature changes trigger a throttled live refresh", async () => {
+test("live repeated applies and row additions do not refetch", async () => {
   const calls: string[] = [];
+  const fetcher = async (url: string) => {
+    calls.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: {
+          rowIds: ["thr_srv_sig:tool:t1"],
+          live: true,
+          label: "Server live 1",
+          digest: "Ran 1 tool.",
+        },
+      }),
+    };
+  };
+  const first = titledRow("thr_srv_sig:tool:t1", "Running tool: bash", "shine");
+  const { items } = timeline([first]);
+  start({ fetchState: fetcher, pollIntervalMs: 10 });
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(first.getAttribute("data-wf-label"), "Server live 1");
+
+  for (let i = 0; i < 8; i++) {
+    const next = titledRow(`thr_srv_sig:tool:t${i + 2}`, "Running tool: less", "shine");
+    items.append(next);
+    rerun();
+  }
+  first.children[0]!.setAttribute("class", "bb-motion-shine");
+  rerun();
+  await wait(40);
+  assert.equal(calls.length, 1);
+  assert.equal(first.getAttribute("data-wf-label"), "Calling tools…");
+  stop!();
+  stop = null;
+});
+
+test("non-live structural changes fetch state once per signature", async () => {
+  const calls: string[] = [];
+  const fetcher = async (url: string) => {
+    calls.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: {
+          rowIds: ["thr_srv_struct:file-read:f1"],
+          live: false,
+          label: "Server digest.",
+          digest: "Server digest.",
+        },
+      }),
+    };
+  };
+  const first = titledRow("thr_srv_struct:file-read:f1", "Read a.ts");
+  const { items } = timeline([first]);
+  start({ fetchState: fetcher, pollIntervalMs: 10 });
+  await settle();
+  assert.equal(calls.length, 1);
+  rerun();
+  await wait(20);
+  assert.equal(calls.length, 1);
+
+  const second = titledRow("thr_srv_struct:tool:t1", "Ran tool: bash");
+  items.append(second);
+  rerun();
+  await settle();
+  assert.equal(calls.length, 2);
+  rerun();
+  await wait(20);
+  assert.equal(calls.length, 2);
+  stop!();
+  stop = null;
+});
+
+test("live-to-not-live transition with unchanged signature fetches once", async () => {
+  let calls = 0;
+  const fetcher = async () => {
+    calls++;
+    return {
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: {
+          rowIds: ["thr_srv_transition:tool:t1"],
+          live: false,
+          label: "Ran 1 tool.",
+          digest: "Ran 1 tool.",
+        },
+      }),
+    };
+  };
+  const tool = titledRow("thr_srv_transition:tool:t1", "Ran tool: bash", "shine");
+  timeline([tool]);
+  start({ fetchState: fetcher, pollIntervalMs: 1000 });
+  await settle();
+  assert.equal(calls, 1);
+  assert.equal(tool.getAttribute("data-wf-label"), "Calling tools…");
+
+  const marker = tool.children[0]!;
+  marker.removeAttribute("data-motion");
+  marker.removeAttribute("class");
+  rerun();
+  await settle();
+  assert.equal(calls, 2);
+  assert.equal(tool.getAttribute("data-wf-label"), "Ran 1 tool.");
+  stop!();
+  stop = null;
+});
+
+test("fallback timer polls only while server reports live without DOM evidence", async () => {
+  const calls: string[] = [];
+  let serverLive = true;
   const fetcher = async (url: string) => {
     calls.push(url);
     const n = calls.length;
@@ -1546,27 +1725,463 @@ test("DOM signature changes trigger a throttled live refresh", async () => {
       json: async () => ({
         turns: {},
         trailing: {
-          rowIds: ["thr_srv_sig:tool:t1"],
-          live: true,
-          label: `Server live ${n}`,
-          digest: "Ran 1 tool.",
+          rowIds: ["thr_srv_fallback:file-read:f1"],
+          live: serverLive,
+          label: serverLive ? `Server live ${n}` : "Finished digest.",
+          digest: "Explored 1 file.",
         },
       }),
     };
   };
-  const first = titledRow("thr_srv_sig:tool:t1", "Running tool: bash", "shine");
-  const { items } = timeline([first]);
-  start({ fetchState: fetcher, pollIntervalMs: 15 });
+  const row1 = titledRow("thr_srv_fallback:file-read:f1", "Read a.ts");
+  timeline([row1]);
+  start({ fetchState: fetcher, pollIntervalMs: 10 });
   await settle();
   assert.equal(calls.length, 1);
-  assert.equal(first.getAttribute("data-wf-label"), "Server live 1");
+  await wait(35);
+  assert.ok(calls.length >= 2, `expected fallback polling, got ${calls.length}`);
+  assert.match(row1.getAttribute("data-wf-label") ?? "", /^Server live \d+$/);
 
-  const second = titledRow("thr_srv_sig:tool:t2", "Running tool: less", "shine");
-  items.append(second);
-  rerun();
-  await wait(40);
-  assert.ok(calls.length >= 2, `expected a refresh after the row signature changed, got ${calls.length}`);
-  assert.match(first.getAttribute("data-wf-label") ?? "", /^Server live \d+$/);
+  serverLive = false;
+  await wait(35);
+  const settledCalls = calls.length;
+  await wait(35);
+  assert.equal(calls.length, settledCalls);
+  assert.equal(row1.getAttribute("data-wf-label"), "Finished digest.");
   stop!();
   stop = null;
+});
+
+test("stop aborts a pending fetch and clears the fallback timer", async () => {
+  let calls = 0;
+  let pendingSignal = null as AbortSignal | null;
+  const fetcher = async (_url: string, init: { signal: AbortSignal }) => {
+    calls++;
+    if (calls === 1) {
+      return {
+        ok: true,
+        json: async () => ({
+          turns: {},
+          trailing: {
+            rowIds: ["thr_srv_stop:file-read:f1"],
+            live: true,
+            label: "Server live.",
+            digest: "Explored 1 file.",
+          },
+        }),
+      };
+    }
+    pendingSignal = init.signal;
+    return await new Promise<never>((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+    });
+  };
+  const row1 = titledRow("thr_srv_stop:file-read:f1", "Read a.ts");
+  timeline([row1]);
+  start({ fetchState: fetcher, pollIntervalMs: 10 });
+  await settle();
+  await wait(20);
+  assert.ok(calls >= 2);
+  stop!();
+  stop = null;
+  assert.equal(pendingSignal?.aborted, true);
+  const stoppedCalls = calls;
+  await wait(30);
+  assert.equal(calls, stoppedCalls);
+});
+
+
+test("observer ignores unrelated DOM and content mutations", () => {
+  const row1 = titledRow("thr_filter:tool:t1", "Ran tool: bash");
+  timeline([row1]);
+  const side = new FakeElement("DIV");
+  body.append(side);
+  start();
+
+  const extra = new FakeElement("SPAN");
+  row1.append(extra);
+  assert.equal(
+    mutation([{ type: "childList", target: row1, addedNodes: [extra], removedNodes: [] }]),
+    false,
+  );
+  assert.equal(
+    mutation([{ type: "attributes", target: side, attributeName: "class", oldValue: null }]),
+    false,
+  );
+  assert.equal(
+    mutation([{ type: "attributes", target: row1, attributeName: "style", oldValue: null }]),
+    false,
+  );
+  assert.equal(
+    mutation([{ type: "attributes", target: side, attributeName: "aria-expanded", oldValue: null }]),
+    false,
+  );
+  const junk = new FakeElement("DIV");
+  side.append(junk);
+  assert.equal(
+    mutation([{ type: "childList", target: side, addedNodes: [junk], removedNodes: [] }]),
+    false,
+  );
+  assert.equal(frames.size, 0);
+  stop!();
+  stop = null;
+});
+
+test("observer schedules for timeline list, row, spacer, divider, marker, and control changes", () => {
+  const rows = [activity(1), activity(2), activity(3), activity(4)];
+  const { items } = timeline(rows);
+  start();
+
+  const added = activity(5);
+  items.append(added);
+  assert.equal(mutation([{ type: "childList", target: items, addedNodes: [added], removedNodes: [] }]), true);
+  flush();
+
+  const spacer = windowSpacer();
+  items.append(spacer);
+  assert.equal(mutation([{ type: "childList", target: items, addedNodes: [spacer], removedNodes: [] }]), true);
+  flush();
+
+  const divider = unreadDivider();
+  items.append(divider);
+  assert.equal(mutation([{ type: "childList", target: items, addedNodes: [divider], removedNodes: [] }]), true);
+  flush();
+
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  assert.equal(
+    mutation([
+      { type: "attributes", target: items, attributeName: "data-timeline-virtual-spacer", oldValue: null },
+    ]),
+    true,
+  );
+  flush();
+
+  items.style.marginBottom = "-8px";
+  assert.equal(
+    mutation([{ type: "attributes", target: items, attributeName: "style", oldValue: null }]),
+    true,
+  );
+  flush();
+
+  spacer.style.top = "10px";
+  assert.equal(
+    mutation([{ type: "attributes", target: spacer, attributeName: "style", oldValue: null }]),
+    true,
+  );
+  flush();
+
+  rows[0]!.setAttribute("class", "changed");
+  assert.equal(
+    mutation([{ type: "attributes", target: rows[0]!, attributeName: "class", oldValue: null }]),
+    true,
+  );
+  flush();
+  assert.equal(
+    mutation([{ type: "attributes", target: rows[0]!, attributeName: "aria-expanded", oldValue: null }]),
+    true,
+  );
+  flush();
+
+  const indicator = new FakeElement("SPAN");
+  indicator.setAttribute("data-motion", "shine");
+  body.append(indicator);
+  assert.equal(mutation([{ type: "childList", target: body, addedNodes: [indicator], removedNodes: [] }]), true);
+  flush();
+  indicator.setAttribute("data-motion", "quiet");
+  assert.equal(
+    mutation([{ type: "attributes", target: indicator, attributeName: "data-motion", oldValue: "shine" }]),
+    true,
+  );
+  flush();
+
+  const marker = new FakeElement("SPAN");
+  marker.setAttribute("class", "bb-motion-shine");
+  body.append(marker);
+  marker.removeAttribute("class");
+  assert.equal(
+    mutation([{ type: "attributes", target: marker, attributeName: "class", oldValue: "bb-motion-shine" }]),
+    true,
+  );
+  flush();
+
+  const textMarker = new FakeElement("SPAN");
+  textMarker.setAttribute("data-motion", "shine");
+  body.append(textMarker);
+  assert.equal(
+    mutation([
+      { type: "childList", target: textMarker, addedNodes: [new FakeElement("SPAN")], removedNodes: [] },
+    ]),
+    true,
+  );
+  flush();
+  stop!();
+  stop = null;
+});
+
+test("thread pane removal clears fold marks", () => {
+  const rows = [activity(1), activity(2), activity(3), activity(4)];
+  const { list } = timeline(rows);
+  start();
+  assert.equal(rows[0]!.getAttribute("data-wf-head"), "collapsed");
+
+  const pane = new FakeElement();
+  pane.append(list);
+  body.children = body.children.filter((child) => child !== list);
+  assert.equal(
+    mutation([{ type: "childList", target: body, addedNodes: [], removedNodes: [pane] }]),
+    true,
+  );
+  flush();
+  assertUntouched(rows);
+  stop!();
+  stop = null;
+});
+
+test("perf: live applies avoid digest/title parsing, gap measurement, and refetch", async () => {
+  const calls: string[] = [];
+  const fetcher = async (url: string) => {
+    calls.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: { rowIds: [], live: true, label: "", digest: "" },
+      }),
+    };
+  };
+  const rows = Array.from({ length: 60 }, (_, i) =>
+    titledRow(`thr_perf_live:tool:call_${i}`, "Running tool: bash", "shine"),
+  );
+  const { items } = timeline(rows);
+  const side = new FakeElement("DIV");
+  body.append(side);
+
+  const desc = Object.getOwnPropertyDescriptor(FakeElement.prototype, "textContent")!;
+  let titleReads = 0;
+  Object.defineProperty(FakeElement.prototype, "textContent", {
+    configurable: true,
+    get(this: FakeElement) {
+      titleReads++;
+      return desc.get!.call(this);
+    },
+  });
+  const rectDesc = Object.getOwnPropertyDescriptor(FakeElement.prototype, "getBoundingClientRect")!;
+  let rectCalls = 0;
+  Object.defineProperty(FakeElement.prototype, "getBoundingClientRect", {
+    configurable: true,
+    value(this: FakeElement) {
+      rectCalls++;
+      return rectDesc.value!.call(this);
+    },
+  });
+  try {
+    start({ fetchState: fetcher, pollIntervalMs: 5 });
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.equal(titleReads, 0);
+    assert.equal(rectCalls, 0);
+
+    for (let i = 0; i < 200; i++) {
+      const junk = new FakeElement("DIV");
+      side.append(junk);
+      assert.equal(
+        mutation([{ type: "childList", target: side, addedNodes: [junk], removedNodes: [] }]),
+        false,
+      );
+    }
+    assert.equal(frames.size, 0);
+
+    for (let i = 0; i < 40; i++) {
+      const added = titledRow(`thr_perf_live:tool:extra_${i}`, "Running tool: bash", "shine");
+      items.append(added);
+      assert.equal(
+        mutation([{ type: "childList", target: items, addedNodes: [added], removedNodes: [] }]),
+        true,
+      );
+    }
+    assert.equal(frames.size, 1);
+    flush();
+    assert.equal(calls.length, 1);
+    assert.equal(titleReads, 0);
+    assert.equal(rectCalls, 0);
+    await wait(20);
+    assert.equal(calls.length, 1);
+  } finally {
+    Object.defineProperty(FakeElement.prototype, "textContent", desc);
+    Object.defineProperty(FakeElement.prototype, "getBoundingClientRect", rectDesc);
+  }
+  stop!();
+  stop = null;
+});
+
+test("perf: gap compensation skips measurement when visibility is unchanged", () => {
+  const rows = [activity(1), activity(2), activity(3), activity(4)];
+  rows.forEach((el, i) => {
+    el.style.position = "absolute";
+    el.style.top = `${i * 48}px`;
+  });
+  timeline(rows, { windowed: true });
+  let rectCalls = 0;
+  const rectDesc = Object.getOwnPropertyDescriptor(FakeElement.prototype, "getBoundingClientRect")!;
+  Object.defineProperty(FakeElement.prototype, "getBoundingClientRect", {
+    configurable: true,
+    value(this: FakeElement) {
+      rectCalls++;
+      return rectDesc.value!.call(this);
+    },
+  });
+  try {
+    start();
+    assert.ok(rectCalls > 0);
+    assert.deepEqual(state(rows), ["collapsed", "hidden", "hidden", "shown"]);
+    assert.equal(rows[3]!.style.translate, "0 -96px");
+    rectCalls = 0;
+
+    rows[0]!.setAttribute("class", "title-changed");
+    rerun([{ type: "attributes", target: rows[0]!, attributeName: "class", oldValue: null }]);
+    assert.equal(rectCalls, 0);
+    assert.deepEqual(state(rows), ["collapsed", "hidden", "hidden", "shown"]);
+    assert.equal(rows[3]!.style.translate, "0 -96px");
+  } finally {
+    Object.defineProperty(FakeElement.prototype, "getBoundingClientRect", rectDesc);
+  }
+  stop!();
+  stop = null;
+});
+
+test("perf: storage is parsed once per storage object and live digests are not persisted", async () => {
+  let getItemCalls = 0;
+  let setItemCalls = 0;
+  const store = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (key: string) => {
+      getItemCalls++;
+      return store.get(key) ?? null;
+    },
+    setItem: (key: string, value: string) => {
+      setItemCalls++;
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: fakeStorage });
+  try {
+    const turns = Array.from({ length: 25 }, (_, i) =>
+      completedTurn(`thr_perf_store:t${i}:turn`, "Worked for 1s").el,
+    );
+    const { items } = timeline(turns);
+    start({ fetchState: async () => Promise.reject(new Error("offline")) });
+    assert.ok(getItemCalls <= 1, `expected one storage read, got ${getItemCalls}`);
+    assert.equal(setItemCalls, 0);
+
+    const more = completedTurn("thr_perf_store:t99:turn", "Worked for 1s").el;
+    items.append(more);
+    rerun();
+    assert.ok(getItemCalls <= 1, `expected no repeated storage reads, got ${getItemCalls}`);
+
+    body = new FakeElement();
+    const live = titledRow("thr_perf_live_store:tool:t1", "Running tool: bash", "shine");
+    timeline([live]);
+    start({ fetchState: async () => Promise.reject(new Error("offline")) });
+    await settle();
+    assert.equal(setItemCalls, 0);
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+  stop!();
+  stop = null;
+});
+
+test("client requests missing turn ids, caches them, and does not refetch on repeated applies", async () => {
+  const urls: string[] = [];
+  const fetcher = async (url: string) => {
+    urls.push(url);
+    return {
+      ok: true,
+      json: async () => ({
+        turns: { "thr_turn_query:t1:turn": "Ran 1 tool." },
+        trailing: { rowIds: [], live: false, label: "", digest: "" },
+      }),
+    };
+  };
+  const t1 = completedTurn("thr_turn_query:t1:turn", "Worked for 1s");
+  const t2 = completedTurn("thr_turn_query:t2:turn", "Worked for 2s");
+  const { items } = timeline([t1.el, t2.el]);
+  start({ fetchState: fetcher });
+  await settle();
+  assert.equal(urls.length, 1);
+  const firstQuery = decodeURIComponent(urls[0]!.split("turnIds=")[1] ?? "");
+  assert.match(firstQuery, /thr_turn_query:t1:turn/);
+  assert.match(firstQuery, /thr_turn_query:t2:turn/);
+  assert.equal(t1.el.getAttribute("data-wf-label"), "Ran 1 tool.");
+
+  rerun();
+  await settle();
+  assert.equal(urls.length, 1);
+
+  const t3 = completedTurn("thr_turn_query:t3:turn", "Worked for 3s");
+  items.append(t3.el);
+  rerun();
+  await settle();
+  assert.equal(urls.length, 2);
+  const secondQuery = decodeURIComponent(urls[1]!.split("turnIds=")[1] ?? "");
+  assert.match(secondQuery, /thr_turn_query:t3:turn/);
+  assert.doesNotMatch(secondQuery, /thr_turn_query:t1:turn/);
+  assert.doesNotMatch(secondQuery, /thr_turn_query:t2:turn/);
+  stop!();
+  stop = null;
+});
+
+test("unsupported timeline DOM stays untouched and logs one concise diagnostic", () => {
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  try {
+    const rows = Array.from({ length: 4 }, (_, i) => {
+      const el = new FakeElement();
+      el.setAttribute("data-timeline-row-id", `unknown-row-${i}`);
+      const title = new FakeElement("SPAN");
+      title.text = "Ran tool: bash";
+      el.append(title);
+      return el;
+    });
+    const list = new FakeElement();
+    list.setAttribute("data-timeline-row-list", "top-level");
+    const items = new FakeElement();
+    items.setAttribute("data-timeline-items", "");
+    items.append(...rows);
+    list.append(items);
+    body.append(list);
+    start();
+    assertUntouched(rows);
+    rerun();
+    rerun();
+    assertUntouched(rows);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /working-fold.*unsupported BB timeline DOM/);
+    stop!();
+    stop = null;
+
+    body = new FakeElement();
+    const sidebar = new FakeElement("DIV");
+    sidebar.setAttribute("class", "sidebar");
+    body.append(sidebar);
+    const before = warnings.length;
+    start();
+    rerun();
+    // An absent timeline (home/loading) stays quiet; only unrecognized markup warns.
+    assert.equal(warnings.length, before);
+    assert.equal(sidebar.hasAttribute("data-wf-head"), false);
+    assert.equal(sidebar.hasAttribute("data-wf-hidden"), false);
+    stop!();
+    stop = null;
+  } finally {
+    console.warn = originalWarn;
+  }
 });

@@ -420,6 +420,31 @@ function collectCompletedTurns(
   }
 }
 
+export function buildTurnDigests(rows: readonly unknown[]): Record<string, string> {
+  const turns: Record<string, string> = {};
+  collectCompletedTurns(rows, turns);
+  return turns;
+}
+
+export function buildTurnDigestsFromTimeline(timeline: unknown): Record<string, string> {
+  const rec = recordOf(timeline);
+  if (!rec) return {};
+  return buildTurnDigests(arrayOf(rowField(rec, "rows")));
+}
+
+export function mergeTurnDigests(
+  current: Readonly<Record<string, string>>,
+  older: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...current };
+  for (const [id, digest] of Object.entries(older)) {
+    if (merged[id] === undefined && typeof digest === "string" && digest.length > 0) {
+      merged[id] = digest;
+    }
+  }
+  return merged;
+}
+
 export function buildTrailingRegion(rows: readonly unknown[]): {
   rowIds: string[];
   rows: UnknownRecord[];

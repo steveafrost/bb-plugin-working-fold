@@ -2,8 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   buildRowsDigest,
+  buildTurnDigests,
+  buildTurnDigestsFromTimeline,
   buildWorkingState,
   buildWorkingStateFromTimeline,
+  mergeTurnDigests,
 } from "./working-state.ts";
 
 test("completed turn digest uses raw timeline fields, dedupes files, and counts categories", () => {
@@ -228,4 +231,50 @@ test("trailing region looks behind a streaming assistant message but not a new u
   assert.equal(nextPrompt.trailing.label, "");
   assert.equal(nextPrompt.trailing.live, false);
   assert.deepEqual(nextPrompt.trailing.rowIds, []);
+});
+
+
+test("turn digest helpers collect completed turns and merge older pages without overwriting", () => {
+  const rows = [
+    {
+      kind: "turn",
+      id: "thr_help:done:turn",
+      status: "completed",
+      children: [{ kind: "work", id: "thr_help:tool:1", workKind: "tool", status: "completed" }],
+    },
+    {
+      kind: "turn",
+      id: "thr_help:running:turn",
+      status: "running",
+      children: [{ kind: "work", id: "thr_help:tool:2", workKind: "tool", status: "pending" }],
+    },
+    {
+      kind: "turn",
+      id: "thr_help:empty:turn",
+      status: "completed",
+      children: [],
+    },
+  ];
+  assert.deepEqual(buildTurnDigests(rows), {
+    "thr_help:done:turn": "Ran 1 tool.",
+  });
+  assert.deepEqual(
+    buildTurnDigestsFromTimeline({ rows }),
+    { "thr_help:done:turn": "Ran 1 tool." },
+  );
+  const latest = { "thr_help:done:turn": "Ran 2 tools." };
+  const older = {
+    "thr_help:done:turn": "Ran 9 tools.",
+    "thr_help:old:turn": "Ran 3 tools.",
+  };
+  const merged = mergeTurnDigests(latest, older);
+  assert.deepEqual(merged, {
+    "thr_help:done:turn": "Ran 2 tools.",
+    "thr_help:old:turn": "Ran 3 tools.",
+  });
+  assert.deepEqual(latest, { "thr_help:done:turn": "Ran 2 tools." });
+  assert.deepEqual(older, {
+    "thr_help:done:turn": "Ran 9 tools.",
+    "thr_help:old:turn": "Ran 3 tools.",
+  });
 });

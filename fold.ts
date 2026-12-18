@@ -18,6 +18,28 @@
 // divider) ends a run.
 
 import { FOLD_DEFAULTS, parseFoldConfig, type FoldOptions } from "./config.ts";
+import {
+  BB_DOM,
+  BB_MUTATION_ATTRIBUTE_FILTER,
+  BB_ROW_ID,
+  BB_TIMELINE_CONTRACT,
+  detectTimelineContract,
+  isActivityRow,
+  isInteractiveRow,
+  isLiveBundle,
+  isReasoningRow,
+  isRegionActivityRow,
+  isShineMarker,
+  isThinkingRow,
+  isTimelineLayoutMutation,
+  isTimelineRelevantMutation,
+  isTurnRow,
+  isWorkSummaryRow,
+  parseRowId,
+  rowHasShine,
+  rowIdOf,
+  summaryHeader,
+} from "./bb-dom.ts";
 import type { WorkingStateResponse, WorkingStateTrailing } from "./working-state.ts";
 
 export interface WorkingStateFetchResponse {
@@ -45,9 +67,12 @@ interface ThreadRuntime {
   timer: ReturnType<typeof setTimeout> | null;
   requestedSignature: string | null;
   currentSignature: string | null;
-  pendingSignature: string | null;
+  currentTurnIds: string[];
   domLive: boolean;
   server: ServerWorkingState | null;
+  cache: Map<string, ServerWorkingState>;
+  turnDigests: Map<string, string>;
+  turnAttempts: Set<string>;
   lastFetchFailed: boolean;
   disposed: boolean;
 }
@@ -97,18 +122,21 @@ function parseWorkingStateResponse(value: unknown): WorkingStateResponse | null 
   return { turns, trailing };
 }
 
-const TOP_LEVEL_LIST = '[data-timeline-row-list="top-level"]';
-const BUNDLE_LIST = '[data-timeline-row-list="bundle"]';
-const ROW_ID = "data-timeline-row-id";
-const ROW = `[${ROW_ID}]`;
-const ITEMS = "data-timeline-items";
-const WINDOWED = "data-timeline-virtual-spacer";
-const WINDOW_SPACER = "data-timeline-window-spacer";
+const TOP_LEVEL_LIST = BB_DOM.topLevelListSelector;
+const BUNDLE_LIST = BB_DOM.bundleListSelector;
+const ROW_ID = BB_DOM.rowIdAttribute;
+const ROW = BB_DOM.rowSelector;
+const ITEMS = BB_DOM.itemsAttribute;
+const WINDOWED = BB_DOM.windowedAttribute;
+const WINDOW_SPACER = BB_DOM.windowSpacerAttribute;
+const ALL_ROW_LISTS = `${BB_DOM.topLevelListSelector}, ${BB_DOM.bundleListSelector}`;
+const ROW_LIST = BB_DOM.rowListAttribute;
+const SCROLL_LANDMARK = BB_DOM.scrollLandmarkAttribute;
+const EXPANDED = BB_DOM.expandedAttribute;
 const BB_WINDOW_THRESHOLD = 20;
 const MAX_HANDLED_BUNDLES = 500;
-const WORK_SUMMARY = /^[^:]+:[^:]+:work-summary:/;
-const SINGLE_ACTIVITY =
-  /^[^:]+:(?:(?:tool|command|file-read|search|file-change|web-search|web-fetch|extension|plan-steps|image-view):|file-edit:.+:file-change:\d+$)/;
+const WORK_SUMMARY = BB_ROW_ID.workSummary;
+const SINGLE_ACTIVITY = BB_ROW_ID.singleActivity;
 
 const HEAD = "data-wf-head";
 const HIDDEN = "data-wf-hidden";
@@ -128,37 +156,6 @@ export function setFoldConfig(values: Record<string, unknown>): void {
   if (next.keepLast === config.keepLast && next.minRun === config.minRun && next.hideThinking === config.hideThinking) return;
   config = next;
   for (const listener of configListeners) listener(next);
-}
-
-// BB 0.51 and 0.52 use the same work-summary ID and bundle list for both kinds.
-// Its own header button distinguishes a closed step (summary tone) from the
-// latest live bundle (shimmer). Inspect only this row's header, not its body.
-function summaryHeader(row: HTMLElement): HTMLButtonElement | null {
-  const header = row.children[0]?.children[0];
-  if (!header?.classList.contains("group/timeline-row")) return null;
-  const button = header.children[0];
-  return button instanceof HTMLButtonElement && button.hasAttribute("aria-expanded") ? button : null;
-}
-
-function isLiveBundle(row: HTMLElement): boolean {
-  if (!WORK_SUMMARY.test(row.dataset.timelineRowId ?? "")) return false;
-  const button = summaryHeader(row);
-  if (!button || button.classList.contains("text-subtle-foreground")) return false;
-  // BB 0.52 marks the live title even when CSS suppresses motion. BB 0.51
-  // uses animate-shine. Ignore markers owned by nested controls or rows.
-  const shine = button.querySelector('[data-motion="shine"], .bb-motion-shine, .animate-shine');
-  return shine?.closest("button") === button && shine.closest(ROW) === row;
-}
-
-function isThinkingRow(row: HTMLElement): boolean {
-  const id = row.dataset.timelineRowId ?? "";
-  return !WORK_SUMMARY.test(id) && /^[^:]+:op:reasoning:/.test(id);
-}
-
-function isActivityRow(row: HTMLElement): boolean {
-  const id = row.dataset.timelineRowId ?? "";
-  if (!WORK_SUMMARY.test(id)) return SINGLE_ACTIVITY.test(id) || isThinkingRow(row);
-  return !summaryHeader(row)?.classList.contains("text-subtle-foreground") && !isLiveBundle(row);
 }
 
 function isRow(el: Element): el is HTMLElement {
@@ -234,13 +231,10 @@ function collectRuns(
 
 // --- Current turn status line and digest -------------------------------------
 
-const REASONING_ID = /^([^:]+):op:reasoning:(.*)$/;
-const INTERACTIVE_ID = /^([^:]+):(question|approval|form|workflow):(.*)$/;
-const TURN_ROW_ID = /^([^:]+):([^:]+):(?:completed-)?turn(?::\d+)?$/;
-const SUMMARY_ID = /^([^:]+):([^:]+):work-summary:(.*)$/;
-const FILE_EDIT_ACTIVITY = /^[^:]+:file-edit:.+:file-change:\d+$/;
-const WORK_ACTIVITY_KIND =
-  /^[^:]+:(?:tool|command|file-read|search|file-change|web-search|web-fetch|extension|plan-steps|image-view|image-generation|delegation):/;
+const REASONING_ID = BB_ROW_ID.reasoning;
+const INTERACTIVE_ID = BB_ROW_ID.interactive;
+const TURN_ROW_ID = BB_ROW_ID.turn;
+const SUMMARY_ID = BB_ROW_ID.summary;
 
 const PENDING_WORK_TEXT =
   /^(?:Running|Reading|Searching|Fetching|Editing|Creating|Deleting|Renaming|Viewing|Generating|Exploring|Listing|Updating plan|Running web search|Running tool|Running workflow|Running in background|Running background|Compiling|Building|Testing)\b/i;
@@ -255,6 +249,7 @@ const ACTIVE_SUMMARY_TEXT =
 const DIGEST_STORAGE_KEY = "working-fold:turn-digests:v1";
 const MAX_DIGEST_ENTRIES = 500;
 const digestCache = new Map<string, string>();
+const parsedStorages = new WeakSet<Storage>();
 
 function safeStorage(name: "localStorage" | "sessionStorage"): Storage | null {
   try {
@@ -271,29 +266,24 @@ function safeStorage(name: "localStorage" | "sessionStorage"): Storage | null {
   }
 }
 
-function readStoredDigests(): Map<string, string> {
-  const out = new Map<string, string>();
+function mergeStoredDigests(): void {
   for (const name of ["localStorage", "sessionStorage"] as const) {
     const storage = safeStorage(name);
-    if (!storage) continue;
+    if (!storage || parsedStorages.has(storage)) continue;
+    parsedStorages.add(storage);
     try {
       const raw = storage.getItem(DIGEST_STORAGE_KEY);
       if (!raw) continue;
       const parsed: unknown = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-        if (typeof value === "string" && value.length > 0) out.set(key, value);
+        if (typeof value === "string" && value.length > 0 && !digestCache.has(key)) {
+          digestCache.set(key, value);
+        }
       }
     } catch {
       // Ignore unavailable or malformed storage.
     }
-  }
-  return out;
-}
-
-function mergeStoredDigests(): void {
-  for (const [storedKey, value] of readStoredDigests()) {
-    if (!digestCache.has(storedKey)) digestCache.set(storedKey, value);
   }
 }
 
@@ -316,6 +306,7 @@ function persistDigests(): void {
     if (!storage) continue;
     try {
       storage.setItem(DIGEST_STORAGE_KEY, text);
+      parsedStorages.add(storage);
     } catch {
       // Storage can be full or blocked; keep the in-memory cache.
     }
@@ -340,50 +331,6 @@ function forgetDigest(key: string): void {
   if (!digestCache.has(key)) return;
   digestCache.delete(key);
   persistDigests();
-}
-
-function rowIdOf(row: HTMLElement): string {
-  return row.getAttribute(ROW_ID) ?? "";
-}
-
-function isInteractiveRow(row: HTMLElement): boolean {
-  return INTERACTIVE_ID.test(rowIdOf(row));
-}
-
-function isRegionActivityRow(row: HTMLElement): boolean {
-  const id = rowIdOf(row);
-  if (WORK_SUMMARY.test(id) || REASONING_ID.test(id) || WORK_ACTIVITY_KIND.test(id)) return true;
-  return FILE_EDIT_ACTIVITY.test(id);
-}
-
-function isTurnRow(row: HTMLElement): boolean {
-  return TURN_ROW_ID.test(rowIdOf(row));
-}
-
-function parseWorkId(id: string): { thread: string; kind: string; rest: string } | null {
-  const match = /^([^:]+):([^:]+):(.*)$/.exec(id);
-  if (!match) return null;
-  return { thread: match[1]!, kind: match[2]!, rest: match[3]! };
-}
-
-function isShineMarker(el: Element): boolean {
-  if (el.getAttribute("data-motion") === "shine") return true;
-  return el.classList.contains("bb-motion-shine") || el.classList.contains("animate-shine");
-}
-
-function containsShine(el: Element, root: HTMLElement): boolean {
-  for (const child of Array.from(el.children)) {
-    if (child.hasAttribute(ROW_ID) && child !== root) continue;
-    if (child.hasAttribute(ITEMS)) continue;
-    if (isShineMarker(child)) return true;
-    if (containsShine(child, root)) return true;
-  }
-  return false;
-}
-
-function rowHasShine(row: HTMLElement): boolean {
-  if (WORK_SUMMARY.test(rowIdOf(row))) return isLiveBundle(row);
-  return containsShine(row, row);
 }
 
 function textOf(el: Element): string {
@@ -421,7 +368,7 @@ function findHeaderButton(row: HTMLElement): HTMLElement | null {
       if (!(child instanceof HTMLElement)) continue;
       if (child.hasAttribute(ROW_ID) && child !== row) continue;
       if (child.hasAttribute(ITEMS)) continue;
-      if (child.tagName === "BUTTON" && child.hasAttribute("aria-expanded")) {
+      if (child.tagName === "BUTTON" && child.hasAttribute(EXPANDED)) {
         found = child;
         return;
       }
@@ -491,7 +438,7 @@ function directChildRows(owner: HTMLElement): HTMLElement[] {
         if (nearestRowAncestor(child) === owner) out.push(child);
         continue;
       }
-      if (child.hasAttribute(ITEMS) || child.hasAttribute("data-timeline-row-list")) {
+      if (child.hasAttribute(ITEMS) || child.hasAttribute(ROW_LIST)) {
         walk(child);
         continue;
       }
@@ -526,7 +473,7 @@ function timelineContainerForList(list: Element): Element {
 function markerIsInsideRowList(marker: Element, scope: Element): boolean {
   let current: Element | null = marker;
   while (current && current !== scope) {
-    if (current.hasAttribute(ROW_ID) || current.hasAttribute("data-timeline-row-list")) return true;
+    if (current.hasAttribute(ROW_ID) || current.hasAttribute(ROW_LIST)) return true;
     current = current.parentElement;
   }
   return false;
@@ -543,9 +490,7 @@ function workingIndicatorRoot(marker: HTMLElement, scope: Element): HTMLElement 
 function workingIndicatorInfo(list: Element): { text: string; live: boolean; element: HTMLElement } | null {
   try {
     const scope = timelineContainerForList(list);
-    const markers = scope.querySelectorAll(
-      '[data-motion="shine"], .bb-motion-shine, .animate-shine',
-    );
+    const markers = scope.querySelectorAll(BB_DOM.shineSelector);
     for (const marker of Array.from(markers)) {
       if (!(marker instanceof HTMLElement)) continue;
       if (markerIsInsideRowList(marker, scope)) continue;
@@ -564,26 +509,38 @@ function workingIndicatorInfo(list: Element): { text: string; live: boolean; ele
   return null;
 }
 
-function isPendingRow(row: HTMLElement): "interactive" | "reasoning" | "work" | null {
+type PendingKind = "interactive" | "reasoning" | "work";
+
+function structuralPendingKind(row: HTMLElement): PendingKind | null {
   const id = rowIdOf(row);
   if (isInteractiveRow(row)) {
-    const text = rowTitleText(row);
-    return rowHasShine(row) || PENDING_INTERACTIVE_TEXT.test(text) ? "interactive" : null;
+    if (rowHasShine(row)) return "interactive";
+    return PENDING_INTERACTIVE_TEXT.test(rowTitleText(row)) ? "interactive" : null;
   }
   if (REASONING_ID.test(id)) {
-    const text = rowTitleText(row);
-    if (rowHasShine(row)) return "reasoning";
-    if (text.length > 0 && !/^Thought\b/iu.test(text)) return "reasoning";
-    return PENDING_REASONING_TEXT.test(text) ? "reasoning" : null;
+    return rowHasShine(row) ? "reasoning" : null;
   }
   if (WORK_SUMMARY.test(id)) {
     if (!isLiveBundle(row)) return null;
-    const text = rowTitleText(row);
-    return ACTIVE_SUMMARY_TEXT.test(text) ? "work" : null;
+    return ACTIVE_SUMMARY_TEXT.test(rowTitleText(row)) ? "work" : null;
   }
   if (isRegionActivityRow(row)) {
+    return rowHasShine(row) ? "work" : null;
+  }
+  return null;
+}
+
+function isPendingRow(row: HTMLElement): PendingKind | null {
+  const kind = structuralPendingKind(row);
+  if (kind !== null) return kind;
+  const id = rowIdOf(row);
+  if (REASONING_ID.test(id)) {
     const text = rowTitleText(row);
-    return rowHasShine(row) || PENDING_WORK_TEXT.test(text) ? "work" : null;
+    if (text.length > 0 && !/^Thought\b/iu.test(text)) return "reasoning";
+    return PENDING_REASONING_TEXT.test(text) ? "reasoning" : null;
+  }
+  if (isRegionActivityRow(row)) {
+    return PENDING_WORK_TEXT.test(rowTitleText(row)) ? "work" : null;
   }
   return null;
 }
@@ -760,7 +717,7 @@ function countRawActivity(id: string, text: string, counts: DigestCounts): void 
     counts.reasoned = true;
     return;
   }
-  const parsed = parseWorkId(id);
+  const parsed = parseRowId(id);
   if (!parsed) return;
   const { kind } = parsed;
   switch (kind) {
@@ -999,8 +956,13 @@ interface RegionOutcome {
   indicator: HTMLElement | null;
 }
 
-function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<string>, list: Element): RegionOutcome {
-  const { topRows, activityRows, interactiveRows, head } = analysis;
+function analyzeRegionStatus(
+  analysis: RegionAnalysis,
+  observedLiveThreads: Set<string>,
+  list: Element,
+  serverStateAvailable = false,
+): RegionOutcome {
+  const { topRows, interactiveRows, head } = analysis;
   if (!head) {
     return { live: false, label: "", shouldHandle: false, threadId: null, cacheKey: null, digest: "", allRows: new Set(), indicator: null };
   }
@@ -1009,41 +971,53 @@ function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<
   const pendingKey = threadId ? `${threadId}:*` : null;
   const cacheKey = stem ? `${stem.thread}:${stem.turn}` : pendingKey;
 
+  const indicator = workingIndicatorInfo(list);
   let pendingInteractive = false;
   let pendingReasoning = false;
   let pendingWork = false;
-  let lastPending: "interactive" | "reasoning" | "work" | null = null;
-  let thinkingText = "";
+  let lastPending: PendingKind | null = null;
+  let pendingReasoningRow: HTMLElement | null = null;
+  let pendingReasoningText = "";
   let sawQualifyingLiveBundle = false;
   let hasPrecedingActivity = false;
 
-  const notePending = (row: HTMLElement, kind: "interactive" | "reasoning" | "work" | null): void => {
+  const notePending = (row: HTMLElement, kind: PendingKind | null): void => {
     if (kind === null) return;
     if (kind === "interactive") pendingInteractive = true;
-    else if (kind === "reasoning") pendingReasoning = true;
-    else pendingWork = true;
-    lastPending = kind;
-    if (kind === "reasoning") {
-      const text = rowTitleText(row);
-      if (text.length > 0) thinkingText = text;
+    else if (kind === "reasoning") {
+      pendingReasoning = true;
+      pendingReasoningRow = row;
+    } else {
+      pendingWork = true;
     }
+    lastPending = kind;
+  };
+
+  // Text-only pending fallback is bounded to the newest candidates. Title
+  // parsing stays off the normal live path, which uses DOM markers.
+  const textCandidates: HTMLElement[] = [];
+  const noteTextCandidate = (row: HTMLElement): void => {
+    textCandidates.push(row);
+    if (textCandidates.length > 4) textCandidates.shift();
   };
 
   const visit = (row: HTMLElement, topLevel: boolean): void => {
     if (isInteractiveRow(row)) {
-      notePending(row, isPendingRow(row));
+      notePending(row, structuralPendingKind(row));
       return;
     }
     if (!isRegionActivityRow(row)) return;
     if (topLevel && WORK_SUMMARY.test(rowIdOf(row)) && isLiveBundle(row)) {
       const qualifies = qualifiesLiveBundleInRegion(row, hasPrecedingActivity);
       if (qualifies) sawQualifyingLiveBundle = true;
-      notePending(row, isPendingRow(row));
+      notePending(row, structuralPendingKind(row));
       if (qualifies) {
         for (const child of directChildRows(row)) visit(child, false);
       }
     } else {
-      notePending(row, isPendingRow(row));
+      const kind = structuralPendingKind(row);
+      if (kind !== null) notePending(row, kind);
+      else if (!WORK_SUMMARY.test(rowIdOf(row))) noteTextCandidate(row);
     }
     if (topLevel) hasPrecedingActivity = true;
   };
@@ -1053,7 +1027,35 @@ function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<
     else if (isRegionActivityRow(row)) visit(row, true);
   }
 
-  const indicator = workingIndicatorInfo(list);
+  if (
+    !pendingInteractive &&
+    !pendingReasoning &&
+    !pendingWork &&
+    !sawQualifyingLiveBundle &&
+    indicator === null
+  ) {
+    for (let i = textCandidates.length - 1; i >= 0; i--) {
+      const row = textCandidates[i]!;
+      const id = rowIdOf(row);
+      if (REASONING_ID.test(id)) {
+        const text = rowTitleText(row);
+        if (text.length > 0 && !/^Thought\b/iu.test(text)) {
+          notePending(row, "reasoning");
+          pendingReasoningText = text;
+          break;
+        }
+        if (PENDING_REASONING_TEXT.test(text)) {
+          notePending(row, "reasoning");
+          pendingReasoningText = text;
+          break;
+        }
+      } else if (PENDING_WORK_TEXT.test(rowTitleText(row))) {
+        notePending(row, "work");
+        break;
+      }
+    }
+  }
+
   const live =
     pendingInteractive ||
     pendingReasoning ||
@@ -1068,6 +1070,8 @@ function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<
     } else if (lastPending === "work") {
       label = "Calling tools…";
     } else if (lastPending === "reasoning" || pendingReasoning) {
+      const thinkingText =
+        pendingReasoningText || (pendingReasoningRow ? rowTitleText(pendingReasoningRow) : "");
       label = shortThinkingStatus([thinkingText, indicator?.text ?? ""]) ?? "Thinking…";
     } else if (indicator !== null) {
       label = shortThinkingStatus([indicator.text]) ?? "Working…";
@@ -1076,13 +1080,23 @@ function analyzeRegionStatus(analysis: RegionAnalysis, observedLiveThreads: Set<
     }
   }
 
-  const digest = regionDigest(topRows);
-  const titleText = topRows.some((row) => rowTitleText(row).length > 0);
-  const hasInteractive = interactiveRows.length > 0;
-  const seenLive = threadId !== null && observedLiveThreads.has(threadId);
-  const cached = cacheKey !== null && loadDigest(cacheKey) !== undefined;
-  const shouldHandle = live || titleText || hasInteractive || seenLive || cached;
-  if (!live && shouldHandle) label = digest || "Worked.";
+  // Live status uses DOM markers only. A server state response supplies its
+  // own digest, so the DOM digest and title scan are needed only as a
+  // fallback when the region is not live and the server state is unavailable.
+  let digest = "";
+  let shouldHandle = live;
+  if (!live && !serverStateAvailable) {
+    digest = regionDigest(topRows);
+    const titleText = topRows.some((row) => rowTitleText(row).length > 0);
+    const hasInteractive = interactiveRows.length > 0;
+    const seenLive = threadId !== null && observedLiveThreads.has(threadId);
+    const cached = cacheKey !== null && loadDigest(cacheKey) !== undefined;
+    shouldHandle = titleText || hasInteractive || seenLive || cached;
+    if (shouldHandle) label = digest || "Worked.";
+  } else if (!live) {
+    shouldHandle = false;
+    label = "";
+  }
 
   const allRows = new Set<HTMLElement>();
   for (const row of topRows) {
@@ -1126,37 +1140,53 @@ export function startFold(
   const turnDigestState = new Map<HTMLElement, { button: HTMLElement | null; original: HTMLElement | null }>();
   let frame: number | null = null;
   let disposed = false;
+  let gapsDirty = false;
+  let contractReady = false;
+  let contractDiagnosticLogged = false;
   const stateFetcher = options.fetchState ?? defaultStateFetcher;
   const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1000);
   const threadRuntimes = new Map<string, ThreadRuntime>();
 
+  const setAttr = (el: HTMLElement, name: string, value: string): boolean => {
+    if (el.getAttribute(name) === value) return false;
+    el.setAttribute(name, value);
+    if (name === HEAD || name === HIDDEN) gapsDirty = true;
+    return true;
+  };
+  const removeAttr = (el: HTMLElement, name: string): boolean => {
+    if (!el.hasAttribute(name)) return false;
+    el.removeAttribute(name);
+    if (name === HEAD || name === HIDDEN) gapsDirty = true;
+    return true;
+  };
+
   // Only a head row is a button; drop what we added when a row stops being one.
   const releaseA11y = (el: HTMLElement) => {
     if (el.dataset.wfOwnsA11y !== "1") return;
-    el.removeAttribute("role");
-    el.removeAttribute("tabindex");
-    el.removeAttribute("aria-expanded");
+    removeAttr(el, "role");
+    removeAttr(el, "tabindex");
+    removeAttr(el, EXPANDED);
     delete el.dataset.wfOwnsA11y;
   };
 
   const clear = (el: HTMLElement) => {
-    el.removeAttribute(HEAD);
-    el.removeAttribute(HIDDEN);
-    el.removeAttribute(LABEL);
+    removeAttr(el, HEAD);
+    removeAttr(el, HIDDEN);
+    removeAttr(el, LABEL);
     releaseA11y(el);
   };
 
   const releaseTurnDigest = (row: HTMLElement) => {
     const state = turnDigestState.get(row);
     if (!state && !row.hasAttribute("data-wf-turn-digest")) return;
-    row.removeAttribute("data-wf-turn-digest");
-    row.removeAttribute("data-wf-turn-label");
-    row.removeAttribute(LABEL);
+    removeAttr(row, "data-wf-turn-digest");
+    removeAttr(row, "data-wf-turn-label");
+    removeAttr(row, LABEL);
     if (state?.button) {
-      state.button.removeAttribute("data-wf-turn-label");
-      state.button.removeAttribute(LABEL);
+      removeAttr(state.button, "data-wf-turn-label");
+      removeAttr(state.button, LABEL);
     }
-    if (state?.original) state.original.removeAttribute("data-wf-turn-original");
+    if (state?.original) removeAttr(state.original, "data-wf-turn-original");
     turnDigestState.delete(row);
   };
 
@@ -1167,26 +1197,26 @@ export function startFold(
       : ((row.children[0] as HTMLElement | undefined) ?? null);
     const previous = turnDigestState.get(row);
     if (previous && previous.button === button && previous.original === original) {
-      if (row.getAttribute(LABEL) !== text) row.setAttribute(LABEL, text);
+      setAttr(row, LABEL, text);
       if (button) {
-        if (button.getAttribute("data-wf-turn-label") !== text) button.setAttribute("data-wf-turn-label", text);
-        if (button.getAttribute(LABEL) !== text) button.setAttribute(LABEL, text);
-      } else if (row.getAttribute("data-wf-turn-label") !== text) {
-        row.setAttribute("data-wf-turn-label", text);
+        setAttr(button, "data-wf-turn-label", text);
+        setAttr(button, LABEL, text);
+      } else {
+        setAttr(row, "data-wf-turn-label", text);
       }
       return;
     }
     if (previous) releaseTurnDigest(row);
-    row.setAttribute("data-wf-turn-digest", "1");
-    row.setAttribute(LABEL, text);
+    setAttr(row, "data-wf-turn-digest", "1");
+    setAttr(row, LABEL, text);
     if (button) {
-      button.setAttribute("data-wf-turn-label", text);
-      button.setAttribute(LABEL, text);
-      if (original) original.setAttribute("data-wf-turn-original", "");
+      setAttr(button, "data-wf-turn-label", text);
+      setAttr(button, LABEL, text);
+      if (original) setAttr(original, "data-wf-turn-original", "");
       turnDigestState.set(row, { button, original });
     } else {
-      row.setAttribute("data-wf-turn-label", text);
-      if (original) original.setAttribute("data-wf-turn-original", "");
+      setAttr(row, "data-wf-turn-label", text);
+      if (original) setAttr(original, "data-wf-turn-original", "");
       turnDigestState.set(row, { button: null, original });
     }
   };
@@ -1198,32 +1228,56 @@ export function startFold(
     }
   }
 
+  function abortThreadRequest(runtime: ThreadRuntime) {
+    const controller = runtime.controller;
+    if (!controller) return;
+    runtime.controller = null;
+    controller.abort();
+  }
+
   function dropThreadRuntime(threadId: string) {
     const runtime = threadRuntimes.get(threadId);
     if (!runtime) return;
     runtime.disposed = true;
     clearRuntimeTimer(runtime);
-    runtime.controller?.abort();
-    runtime.controller = null;
+    abortThreadRequest(runtime);
     threadRuntimes.delete(threadId);
+  }
+
+  const MAX_SERVER_CACHE_ENTRIES = 8;
+
+  function stateForSignature(runtime: ThreadRuntime, signature: string): ServerWorkingState | null {
+    return (
+      runtime.cache.get(signature) ??
+      (runtime.server?.signature === signature ? runtime.server : null)
+    );
+  }
+
+  function missingTurnIds(runtime: ThreadRuntime): string[] {
+    return runtime.currentTurnIds.filter(
+      (id) => !runtime.turnDigests.has(id) && !runtime.turnAttempts.has(id),
+    );
   }
 
   function startThreadFetch(threadId: string, runtime: ThreadRuntime, signature: string) {
     if (disposed || runtime.disposed) return;
     if (runtime.controller) {
-      runtime.pendingSignature = signature;
-      return;
+      if (runtime.requestedSignature === signature) return;
+      abortThreadRequest(runtime);
     }
     clearRuntimeTimer(runtime);
     const controller = new AbortController();
     runtime.controller = controller;
     runtime.requestedSignature = signature;
+    const turnIds = missingTurnIds(runtime);
     const currentRuntime = () =>
       !disposed && !runtime.disposed && threadRuntimes.get(threadId) === runtime;
-    const url = `/api/v1/plugins/working-fold/http/state?threadId=${encodeURIComponent(threadId)}`;
+    const stateUrl =
+      `/api/v1/plugins/working-fold/http/state?threadId=${encodeURIComponent(threadId)}` +
+      (turnIds.length > 0 ? `&turnIds=${encodeURIComponent(turnIds.join(","))}` : "");
     void (async () => {
       try {
-        const response = await stateFetcher(url, {
+        const response = await stateFetcher(stateUrl, {
           signal: controller.signal,
           credentials: "same-origin",
         });
@@ -1233,49 +1287,54 @@ export function startFold(
         if (controller.signal.aborted || !currentRuntime()) return;
         const parsed = parseWorkingStateResponse(data);
         if (!parsed) throw new Error("invalid working-fold state response");
-        runtime.server = { ...parsed, signature };
+        const state: ServerWorkingState = { ...parsed, signature };
+        runtime.cache.set(signature, state);
+        while (runtime.cache.size > MAX_SERVER_CACHE_ENTRIES) {
+          const oldest = runtime.cache.keys().next().value;
+          if (oldest === undefined) break;
+          runtime.cache.delete(oldest);
+        }
+        if (runtime.currentSignature === signature) runtime.server = state;
+        for (const [id, digest] of Object.entries(parsed.turns)) {
+          runtime.turnDigests.set(id, digest);
+          runtime.turnAttempts.delete(id);
+        }
+        for (const id of turnIds) {
+          if (parsed.turns[id] === undefined) runtime.turnAttempts.add(id);
+        }
         runtime.lastFetchFailed = false;
       } catch {
         if (controller.signal.aborted || !currentRuntime()) return;
         runtime.lastFetchFailed = true;
       } finally {
         if (runtime.controller === controller) runtime.controller = null;
-        if (!controller.signal.aborted && currentRuntime()) {
-          schedule();
-          const current = runtime.currentSignature;
-          if (current && runtime.requestedSignature !== current) {
-            if (!runtime.domLive) startThreadFetch(threadId, runtime, current);
-            else ensureThreadTimer(threadId, runtime);
-          } else if (current) {
-            runtime.pendingSignature = null;
-            if (
-              runtime.domLive ||
-              (runtime.server?.signature === current && runtime.server.trailing.live)
-            ) {
-              ensureThreadTimer(threadId, runtime);
-            }
-          }
-        }
+        if (!controller.signal.aborted && currentRuntime()) schedule();
       }
     })();
   }
 
+  // Only a server that still reports a live trailing turn while the DOM has
+  // no live evidence needs a timer. Normal live updates come from the DOM.
   function ensureThreadTimer(threadId: string, runtime: ThreadRuntime, delay = pollIntervalMs) {
     if (disposed || runtime.disposed || runtime.timer !== null) return;
+    if (runtime.domLive || runtime.controller) return;
+    const signature = runtime.currentSignature;
+    if (!signature) return;
+    if (!stateForSignature(runtime, signature)?.trailing.live) return;
     runtime.timer = setTimeout(() => {
       runtime.timer = null;
       if (disposed || runtime.disposed || threadRuntimes.get(threadId) !== runtime) return;
-      const signature = runtime.currentSignature;
-      if (!signature) return;
-      if (runtime.controller) {
-        runtime.pendingSignature = signature;
-        return;
-      }
-      startThreadFetch(threadId, runtime, signature);
+      if (runtime.domLive || runtime.controller) return;
+      const current = runtime.currentSignature;
+      if (!current) return;
+      if (!stateForSignature(runtime, current)?.trailing.live) return;
+      startThreadFetch(threadId, runtime, current);
     }, Math.max(0, delay));
   }
 
-  function syncFetches(visible: Map<string, { signature: string; domLive: boolean }>) {
+  function syncFetches(
+    visible: Map<string, { signature: string; domLive: boolean; turnIds: string[] }>,
+  ) {
     for (const threadId of Array.from(threadRuntimes.keys())) {
       if (!visible.has(threadId)) dropThreadRuntime(threadId);
     }
@@ -1287,34 +1346,43 @@ export function startFold(
           timer: null,
           requestedSignature: null,
           currentSignature: null,
-          pendingSignature: null,
+          currentTurnIds: [],
           domLive: false,
           server: null,
+          cache: new Map(),
+          turnDigests: new Map(),
+          turnAttempts: new Set(),
           lastFetchFailed: false,
           disposed: false,
         };
         threadRuntimes.set(threadId, runtime);
       }
+      const previousDomLive = runtime.domLive;
       runtime.currentSignature = info.signature;
+      runtime.currentTurnIds = info.turnIds;
       runtime.domLive = info.domLive;
-      if (runtime.controller) {
-        if (runtime.requestedSignature !== info.signature) runtime.pendingSignature = info.signature;
+
+      const initial = runtime.requestedSignature === null && runtime.controller === null;
+      const signatureChanged = runtime.requestedSignature !== info.signature;
+      const liveToNotLive = previousDomLive && !info.domLive;
+      const needsFetch = initial || (!info.domLive && (signatureChanged || liveToNotLive));
+
+      if (needsFetch) {
+        clearRuntimeTimer(runtime);
+        if (runtime.controller) {
+          if (runtime.requestedSignature === info.signature && !liveToNotLive) {
+            // Coalesce an in-flight request for the same structure.
+            continue;
+          }
+          abortThreadRequest(runtime);
+        }
+        startThreadFetch(threadId, runtime, info.signature);
         continue;
       }
-      const needsSignatureFetch = runtime.requestedSignature !== info.signature;
-      const serverLive =
-        runtime.server?.signature === info.signature && runtime.server.trailing.live;
-      const live = info.domLive || Boolean(serverLive);
-      if (runtime.requestedSignature === null) {
-        startThreadFetch(threadId, runtime, info.signature);
-      } else if (needsSignatureFetch) {
-        if (!runtime.domLive) {
-          clearRuntimeTimer(runtime);
-          startThreadFetch(threadId, runtime, info.signature);
-        } else {
-          ensureThreadTimer(threadId, runtime);
-        }
-      } else if (live) {
+
+      // Do not start or restart a fetch while the DOM is live. An in-flight
+      // request may finish and is applied only when its signature matches.
+      if (!info.domLive && !runtime.controller) {
         ensureThreadTimer(threadId, runtime);
       } else {
         clearRuntimeTimer(runtime);
@@ -1335,6 +1403,21 @@ export function startFold(
 
   const apply = () => {
     frame = null;
+    if (!contractReady) {
+      const contract = detectTimelineContract(document);
+      if (!contract.supported) {
+        if (contract.reason !== "absent" && !contractDiagnosticLogged) {
+          contractDiagnosticLogged = true;
+          if (typeof console !== "undefined" && typeof console.warn === "function") {
+            console.warn(
+              `working-fold: unsupported BB timeline DOM (${contract.reason}; expected ${BB_TIMELINE_CONTRACT}). Folding is disabled.`,
+            );
+          }
+        }
+        return;
+      }
+      contractReady = true;
+    }
     const next = new Set<HTMLElement>();
     const nextThoughts = new Set<HTMLElement>();
     const nextHiddenIndicators = new Set<HTMLElement>();
@@ -1342,7 +1425,7 @@ export function startFold(
     const regionAllRows = new Set<HTMLElement>();
     const regionTopRowsByList = new Map<Element, Set<HTMLElement>>();
     const nextTurnRows = new Set<HTMLElement>();
-    const visibleThreads = new Map<string, { signature: string; domLive: boolean }>();
+    const visibleThreads = new Map<string, { signature: string; domLive: boolean; turnIds: string[] }>();
 
     // The live or just-finished turn is the trailing work region at the top
     // level: rows after the last conversation/completed turn row, including
@@ -1370,7 +1453,7 @@ export function startFold(
             else finishRun();
           } else {
             if (child.hasAttribute(WINDOW_SPACER)) trailingSpacer = true;
-            else if (child.hasAttribute("data-scroll-landmark-id")) trailingSpacer = false;
+            else if (child.hasAttribute(SCROLL_LANDMARK)) trailingSpacer = false;
             finishRun();
           }
         }
@@ -1380,7 +1463,11 @@ export function startFold(
       const threadId = regionThreadId(topRows);
       const signature = topRows.map((row) => rowIdOf(row)).join("\u001f");
       const runtime = threadId ? threadRuntimes.get(threadId) : undefined;
-      const serverState = runtime?.server ?? null;
+      const serverState = runtime && signature ? stateForSignature(runtime, signature) : null;
+      const visibleTurnIds: string[] = [];
+      for (const row of topRows) {
+        if (isTurnRow(row)) visibleTurnIds.push(rowIdOf(row));
+      }
 
       for (const row of topRows) {
         if (!isTurnRow(row)) continue;
@@ -1388,10 +1475,10 @@ export function startFold(
         let digest: string | undefined;
         if (match) {
           if (serverState) {
-            digest = serverState.turns[rowIdOf(row)];
+            digest = serverState.turns[rowIdOf(row)] ?? runtime?.turnDigests.get(rowIdOf(row));
             if (digest === undefined && runtime?.lastFetchFailed) digest = localTurnDigest(match);
           } else {
-            digest = localTurnDigest(match);
+            digest = runtime?.turnDigests.get(rowIdOf(row)) ?? localTurnDigest(match);
           }
         }
         if (digest !== undefined) {
@@ -1404,12 +1491,12 @@ export function startFold(
       }
 
       const analysis = lastRun.length > 0 && !trailingSpacer ? analyzeTrailingRegion(lastRun) : null;
+      const matchingServer =
+        serverState && threadId && serverState.signature === signature ? serverState : null;
       let domLive = false;
       if (analysis) {
-        let outcome = analyzeRegionStatus(analysis, observedLiveThreads, list);
+        let outcome = analyzeRegionStatus(analysis, observedLiveThreads, list, matchingServer !== null);
         domLive = outcome.live;
-        const matchingServer =
-          serverState && threadId && serverState.signature === signature ? serverState : null;
         if (matchingServer) {
           const trailing = matchingServer.trailing;
           const usable =
@@ -1445,7 +1532,9 @@ export function startFold(
           for (const row of outcome.allRows) regionAllRows.add(row);
           if (outcome.live && outcome.indicator) nextHiddenIndicators.add(outcome.indicator);
           if (outcome.live && outcome.threadId) observedLiveThreads.add(outcome.threadId);
-          if (outcome.cacheKey && outcome.digest.length > 0) saveDigest(outcome.cacheKey, outcome.digest);
+          if (!outcome.live && outcome.cacheKey && outcome.digest.length > 0) {
+            saveDigest(outcome.cacheKey, outcome.digest);
+          }
 
           const head = analysis.head;
           const open = expanded.has(rowIdOf(head));
@@ -1453,33 +1542,35 @@ export function startFold(
             if (!isRegionActivityRow(row)) continue;
             next.add(row);
             if (row === head) {
-              row.setAttribute(HEAD, open ? "expanded" : "collapsed");
-              row.setAttribute(LABEL, outcome.label);
-              if (!row.hasAttribute("role") && !row.hasAttribute("tabindex") && !row.hasAttribute("aria-expanded")) {
-                row.setAttribute("role", "button");
-                row.setAttribute("tabindex", "0");
+              setAttr(row, HEAD, open ? "expanded" : "collapsed");
+              setAttr(row, LABEL, outcome.label);
+              if (!row.hasAttribute("role") && !row.hasAttribute("tabindex") && !row.hasAttribute(EXPANDED)) {
+                setAttr(row, "role", "button");
+                setAttr(row, "tabindex", "0");
                 row.dataset.wfOwnsA11y = "1";
               }
-              if (row.dataset.wfOwnsA11y === "1" && row.getAttribute("aria-expanded") !== String(open)) {
-                row.setAttribute("aria-expanded", String(open));
+              if (row.dataset.wfOwnsA11y === "1" && row.getAttribute(EXPANDED) !== String(open)) {
+                setAttr(row, EXPANDED, String(open));
               }
-              row.removeAttribute(HIDDEN);
+              removeAttr(row, HIDDEN);
             } else {
-              row.removeAttribute(HEAD);
-              row.removeAttribute(LABEL);
+              removeAttr(row, HEAD);
+              removeAttr(row, LABEL);
               releaseA11y(row);
-              if (open) row.removeAttribute(HIDDEN);
-              else row.setAttribute(HIDDEN, "");
+              if (open) removeAttr(row, HIDDEN);
+              else setAttr(row, HIDDEN, "");
             }
           }
         }
       }
-      if (threadId && signature) visibleThreads.set(threadId, { signature, domLive });
+      if (threadId && signature) {
+        visibleThreads.set(threadId, { signature, domLive, turnIds: visibleTurnIds });
+      }
     }
 
     // BB reconciles the outer windowed row's height when its inner list changes.
     for (const list of Array.from(document.querySelectorAll(`${TOP_LEVEL_LIST}, ${BUNDLE_LIST}`))) {
-      const inBundle = list.getAttribute("data-timeline-row-list") === "bundle";
+      const inBundle = list.getAttribute(ROW_LIST) === BB_DOM.bundleListValue;
       const owner = inBundle ? list.closest(ROW) : null;
       if (inBundle) {
         if (owner instanceof HTMLElement && regionAllRows.has(owner)) continue;
@@ -1489,9 +1580,9 @@ export function startFold(
       const flowWindowed = inBundle && containers.some(isFlowWindowed);
       const hideThinking = opts.hideThinking && !list.hasAttribute(WINDOWED);
       if (owner instanceof HTMLElement && (opts.keepLast === 0 || flowWindowed)) {
-        const id = owner.dataset.timelineRowId!;
+        const id = rowIdOf(owner);
         const button = summaryHeader(owner);
-        if (!handledBundles.has(id) && button?.getAttribute("aria-expanded") === "true" &&
+        if (!handledBundles.has(id) && button?.getAttribute(EXPANDED) === "true" &&
             countBundleActivity(containers, opts.hideThinking, flowWindowed) >= opts.minRun) {
           rememberBundle(id);
           nativeToggles.push(button);
@@ -1505,30 +1596,30 @@ export function startFold(
         const folded = run.slice(0, run.length - opts.keepLast);
         const head = folded[0];
         if (!head) continue;
-        const key = head.dataset.timelineRowId ?? "";
+        const key = rowIdOf(head);
         const open = expanded.has(key);
         const n = folded.length;
         const noun = n === 1 ? "step" : "steps";
         const label = `${n}${opts.keepLast > 0 ? " earlier" : ""} ${noun}`;
 
-        head.setAttribute(HEAD, open ? "expanded" : "collapsed");
-        head.setAttribute(LABEL, open ? `Hide ${label}` : label);
-        if (!head.hasAttribute("role") && !head.hasAttribute("tabindex") && !head.hasAttribute("aria-expanded")) {
-          head.setAttribute("role", "button");
-          head.setAttribute("tabindex", "0");
+        setAttr(head, HEAD, open ? "expanded" : "collapsed");
+        setAttr(head, LABEL, open ? `Hide ${label}` : label);
+        if (!head.hasAttribute("role") && !head.hasAttribute("tabindex") && !head.hasAttribute(EXPANDED)) {
+          setAttr(head, "role", "button");
+          setAttr(head, "tabindex", "0");
           head.dataset.wfOwnsA11y = "1";
         }
-        if (head.dataset.wfOwnsA11y === "1" && head.getAttribute("aria-expanded") !== String(open)) {
-          head.setAttribute("aria-expanded", String(open));
+        if (head.dataset.wfOwnsA11y === "1" && head.getAttribute(EXPANDED) !== String(open)) {
+          setAttr(head, EXPANDED, String(open));
         }
-        head.removeAttribute(HIDDEN);
+        removeAttr(head, HIDDEN);
         next.add(head);
 
         for (const row of folded.slice(1)) {
-          if (open) row.removeAttribute(HIDDEN);
-          else row.setAttribute(HIDDEN, "");
-          row.removeAttribute(HEAD);
-          row.removeAttribute(LABEL);
+          if (open) removeAttr(row, HIDDEN);
+          else setAttr(row, HIDDEN, "");
+          removeAttr(row, HEAD);
+          removeAttr(row, LABEL);
           releaseA11y(row);
           next.add(row);
         }
@@ -1539,15 +1630,33 @@ export function startFold(
     }
     for (const el of marked) if (!next.has(el)) clear(el);
     marked = next;
-    for (const el of hiddenThoughts) if (!nextThoughts.has(el)) el.removeAttribute(THINKING_HIDDEN);
-    for (const el of nextThoughts) if (!el.hasAttribute(THINKING_HIDDEN)) el.setAttribute(THINKING_HIDDEN, "");
+    for (const el of hiddenThoughts) if (!nextThoughts.has(el)) removeAttr(el, THINKING_HIDDEN);
+    for (const el of nextThoughts) if (!el.hasAttribute(THINKING_HIDDEN)) setAttr(el, THINKING_HIDDEN, "");
     hiddenThoughts = nextThoughts;
-    for (const el of hiddenIndicators) if (!nextHiddenIndicators.has(el)) el.removeAttribute("data-wf-working-hidden");
-    for (const el of nextHiddenIndicators) if (!el.hasAttribute("data-wf-working-hidden")) el.setAttribute("data-wf-working-hidden", "");
+    for (const el of hiddenIndicators) if (!nextHiddenIndicators.has(el)) removeAttr(el, "data-wf-working-hidden");
+    for (const el of nextHiddenIndicators) if (!el.hasAttribute("data-wf-working-hidden")) setAttr(el, "data-wf-working-hidden", "");
     hiddenIndicators = nextHiddenIndicators;
-    compensateVirtualGaps();
+    let detachedLayout = false;
+    for (const el of shifted) {
+      if (!el.isConnected) {
+        detachedLayout = true;
+        break;
+      }
+    }
+    if (!detachedLayout) {
+      for (const el of containers) {
+        if (!el.isConnected) {
+          detachedLayout = true;
+          break;
+        }
+      }
+    }
+    if (gapsDirty || detachedLayout) {
+      gapsDirty = false;
+      compensateVirtualGaps();
+    }
     for (const button of nativeToggles) {
-      if (button.isConnected && button.getAttribute("aria-expanded") === "true") button.click();
+      if (button.isConnected && button.getAttribute(EXPANDED) === "true") button.click();
     }
     syncFetches(visibleThreads);
   };
@@ -1564,7 +1673,7 @@ export function startFold(
   const compensateVirtualGaps = () => {
     const nextShifted = new Set<HTMLElement>();
     const nextContainers = new Set<HTMLElement>();
-    for (const items of document.querySelectorAll<HTMLElement>("[data-timeline-items]")) {
+    for (const items of document.querySelectorAll<HTMLElement>(`[${ITEMS}]`)) {
       const rows = [...items.children].filter(
         (el): el is HTMLElement => el instanceof HTMLElement && el.style.position === "absolute",
       );
@@ -1599,8 +1708,12 @@ export function startFold(
         nextContainers.add(items);
       }
     }
-    for (const el of shifted) if (!nextShifted.has(el)) el.style.translate = "";
-    for (const el of containers) if (!nextContainers.has(el)) el.style.marginBottom = "";
+    for (const el of shifted) {
+      if (!nextShifted.has(el) && el.style.translate) el.style.translate = "";
+    }
+    for (const el of containers) {
+      if (!nextContainers.has(el) && el.style.marginBottom) el.style.marginBottom = "";
+    }
     shifted.clear();
     for (const el of nextShifted) shifted.add(el);
     containers.clear();
@@ -1619,11 +1732,11 @@ export function startFold(
   const toggleFrom = (event: Event): boolean => {
     const target = event.target;
     if (!(target instanceof HTMLElement) || !target.hasAttribute(HEAD)) return false;
-    const key = target.dataset.timelineRowId ?? "";
+    const key = rowIdOf(target);
     if (expanded.has(key)) expanded.delete(key);
     else expanded.add(key);
     const owner = target.closest(BUNDLE_LIST)?.closest(ROW);
-    if (owner instanceof HTMLElement && isLiveBundle(owner)) rememberBundle(owner.dataset.timelineRowId!);
+    if (owner instanceof HTMLElement && isLiveBundle(owner)) rememberBundle(rowIdOf(owner));
     event.preventDefault();
     event.stopPropagation();
     if (frame !== null) cancelAnimationFrame(frame);
@@ -1639,21 +1752,32 @@ export function startFold(
     // Record header clicks even when the live shimmer is paused.
     const button = event.target instanceof Element ? event.target.closest("button") : null;
     const owner = button?.closest(ROW);
-    if (owner instanceof HTMLElement && WORK_SUMMARY.test(owner.dataset.timelineRowId ?? "") &&
+    if (owner instanceof HTMLElement && WORK_SUMMARY.test(rowIdOf(owner)) &&
         button === summaryHeader(owner)) {
-      rememberBundle(owner.dataset.timelineRowId!);
+      rememberBundle(rowIdOf(owner));
     }
   };
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Enter" || event.key === " ") toggleFrom(event);
   };
 
-  const observer = new MutationObserver(schedule);
+  const observer = new MutationObserver((records) => {
+    if (disposed) return;
+    let relevant = false;
+    for (const record of Array.isArray(records) ? records : []) {
+      if (isTimelineRelevantMutation(record, document)) {
+        relevant = true;
+        if (isTimelineLayoutMutation(record)) gapsDirty = true;
+      }
+    }
+    if (relevant) schedule();
+  });
   observer.observe(document.body, {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: [ROW_ID, WINDOWED, WINDOW_SPACER, "style", "class", "data-motion", "aria-expanded"],
+    attributeOldValue: true,
+    attributeFilter: [...BB_MUTATION_ATTRIBUTE_FILTER],
   });
   document.addEventListener("click", onClick, { capture: true, signal });
   document.addEventListener("keydown", onKeyDown, { capture: true, signal });

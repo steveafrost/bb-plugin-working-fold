@@ -49,6 +49,7 @@
   "scripts": {
     "build": "bb plugin build",
     "typecheck": "tsc --noEmit",
-    "test": "node --test *.test.ts"
+    "test": "node --test *.test.ts",
+    "smoke:browser": "node smoke-browser.mjs"
   }
 }

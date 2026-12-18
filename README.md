@@ -27,10 +27,20 @@ completed turn row) collapses to one expandable line at its first activity row.
 
 The plugin serves the computed state at `GET
 /api/v1/plugins/working-fold/http/state?threadId=<id>` (local BB auth). The page
-fetches it for the visible thread when the top-level row IDs change and polls
-about once a second while the turn looks live. DOM-derived digests and the
-browser digest cache remain as an offline fallback if that request fails. The
-working indicator is read only from this timeline’s container, not other panes.
+fetches it only when it can matter: the first visible mount for a thread, a
+top-level structural change while the turn is not live, and when the turn stops
+being live (even if the row signature is unchanged). Live labels come from DOM
+indicator and pending markers; the page caches state by thread and signature and
+does not fetch while the DOM is live except for a request already in flight. A
+small fallback timer runs only when the server reports a live turn while the DOM
+shows no live evidence. DOM-derived digests and the browser digest cache remain
+as an offline fallback if that request fails. The working indicator is read only
+from this timeline’s container, not other panes.
+
+Completed turn rows loaded beyond the latest timeline page include their missing
+row IDs in a `turnIds=` query parameter. The route resolves them from older
+timeline pages up to a cap, caches found digests per thread, and keeps the normal
+one-call latest-page path when no older IDs are needed.
 
 The live status and digest also work in flow-windowed top-level lists. Generic
 “N earlier steps” folding still leaves flow-windowed runs untouched.
@@ -60,11 +70,21 @@ Working Fold leaves flow-windowed generic runs untouched. BB derives spacer
 heights from row measurements and ignores zero-height measurements.
 `hideThinking` also leaves Thoughts untouched inside step summaries and
 expanded completed turns. Generic runs never cross a window spacer or the
-unread divider. These DOM markers are internal to BB; recheck them after
-upgrades.
+unread divider. BB DOM selectors and markers live in `bb-dom.ts` with a contract
+version and feature detection; an absent timeline stays idle and quiet, while
+unrecognized timeline markup is left untouched and logs one concise diagnostic.
+Recheck that adapter after BB upgrades.
 
-    npm test           # fold, working-state, and route tests (Node 24+)
+    npm test              # fold, working-state, and route tests (Node 24+)
     npm run typecheck
+    npm run smoke:browser # headless browser smoke + performance test (needs bb)
 
     bb plugin install path:$PWD
-    bb plugin dev     # rebuild + reload on save
+    bb plugin dev         # rebuild + reload on save
+
+`npm run smoke:browser` builds a local fixture that runs the compiled content
+script in a real headless browser through `bb browser-automation`. It checks one
+collapsed live line over 200+ rows, unrelated mutations not scheduling applies,
+live row additions not refetching, and the live-to-done digest transition, and
+reports apply counts and timings. It skips only when `bb` or its browser is
+absent.
