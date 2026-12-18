@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { FOLD_DEFAULTS, FOLD_LIMITS } from "./config.ts";
+import { buildWorkingStateFromTimeline } from "./working-state.ts";
 
 export default function workingFold(bb: BbPluginApi) {
   bb.settings.define({
@@ -25,4 +26,29 @@ export default function workingFold(bb: BbPluginApi) {
       default: FOLD_DEFAULTS.hideThinking,
     },
   });
+  bb.http.route("GET", "/state", async (context) => {
+    const threadId = context.req.query("threadId")?.trim();
+    if (!threadId) {
+      return context.json({ error: "threadId query parameter is required" }, 400);
+    }
+    try {
+      const timelineApi =
+        bb.sdk?.threads ??
+        (bb as unknown as { threads?: BbPluginApi["sdk"]["threads"] }).threads;
+      if (!timelineApi) throw new Error("thread timeline API is unavailable");
+      const timeline = await timelineApi.timeline({
+        threadId,
+        includeNestedRows: true,
+        segmentLimit: 100,
+      });
+      return context.json(buildWorkingStateFromTimeline(timeline));
+    } catch (error) {
+      bb.log?.warn(
+        `working-fold state failed for ${threadId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+      return context.json({ error: "working-fold state unavailable" }, 500);
+    }
+  }, { auth: "local" });
 }

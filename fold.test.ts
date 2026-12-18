@@ -10,11 +10,16 @@ class FakeElement {
   style: Record<string, string> = {};
   height = 40;
   parentElement: FakeElement | null = null;
+  text = "";
 
   tagName: string;
 
   constructor(tagName = "DIV") {
     this.tagName = tagName;
+  }
+
+  get textContent(): string {
+    return this.text + this.children.map((child) => child.textContent).join("");
   }
 
   get isConnected(): boolean {
@@ -157,8 +162,8 @@ beforeEach(async () => {
 afterEach(() => stop?.());
 
 /** Start the fold and run its first pass. */
-function start() {
-  stop = startFold(new AbortController().signal);
+function start(options?: Parameters<typeof startFold>[1]) {
+  stop = startFold(new AbortController().signal, options);
   flush();
 }
 /** Deliver a mutation to the observer and run the pass it schedules. */
@@ -935,4 +940,587 @@ test("saved settings reload from typed and string values without losing zero or 
     assert.deepEqual(loaded, expected);
     assert.deepEqual(parseFoldConfig(JSON.parse(JSON.stringify(loaded))), expected);
   }
+});
+
+// --- Current turn line, digest, and completed turn rows ---------------------
+
+function titledRow(
+  id: string,
+  text: string,
+  marker: "none" | "shine" | "animate" = "none",
+): FakeElement {
+  const el = row(id);
+  const span = new FakeElement("SPAN");
+  span.text = text;
+  if (marker === "shine") {
+    span.setAttribute("data-motion", "shine");
+    span.setAttribute("class", "bb-motion-shine");
+  } else if (marker === "animate") {
+    span.setAttribute("class", "animate-shine");
+  }
+  el.append(span);
+  return el;
+}
+
+function liveSummary(id: string, titleText: string) {
+  const owner = row(id);
+  const card = new FakeElement();
+  const header = new FakeElement();
+  header.setAttribute("class", "group/timeline-row");
+  const button = new FakeButton();
+  button.setAttribute("aria-expanded", "true");
+  button.setAttribute("class", "group/toggle text-foreground");
+  const title = new FakeElement("SPAN");
+  title.text = titleText;
+  title.setAttribute("class", "shrink-0 whitespace-pre bb-motion-shine");
+  title.setAttribute("data-motion", "shine");
+  const label = new FakeElement("SPAN");
+  label.append(title);
+  button.append(label, new FakeElement("SVG"));
+  header.append(button);
+  const content = new FakeElement();
+  card.append(header, content);
+  owner.append(card);
+  return { owner, button, title, content, card, header };
+}
+
+function completedTurn(id: string, titleText: string) {
+  const el = row(id);
+  const card = new FakeElement();
+  const header = new FakeElement();
+  header.setAttribute("class", "group/timeline-row");
+  const button = new FakeButton();
+  button.setAttribute("aria-expanded", "false");
+  const label = new FakeElement("SPAN");
+  const title = new FakeElement("SPAN");
+  title.text = titleText;
+  label.append(title);
+  button.append(label, new FakeElement("SVG"));
+  header.append(button);
+  const content = new FakeElement();
+  card.append(header, content);
+  el.append(card);
+  return { el, button, label, title, content };
+}
+
+test("live current region shows one updating status line and cleans up", () => {
+  const message = titledRow("thr_cur_live:assistant:1", "Let me check.");
+  const reasoning = titledRow(
+    "thr_cur_live:op:reasoning:kind:reasoning|turn:t1|item:r1",
+    "Inspecting the timeline",
+    "shine",
+  );
+  const tool = titledRow("thr_cur_live:tool:call_1", "Running tool: bash", "shine");
+  const { items } = timeline([message, reasoning]);
+  start();
+  assert.equal(reasoning.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(reasoning.getAttribute("data-wf-label"), "Inspecting the timeline");
+  assert.equal(reasoning.getAttribute("role"), "button");
+  assert.equal(reasoning.getAttribute("tabindex"), "0");
+  assert.equal(reasoning.getAttribute("aria-expanded"), "false");
+  assertUntouched([message]);
+
+  items.append(tool);
+  rerun();
+  assert.equal(reasoning.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(tool.hasAttribute("data-wf-hidden"), true);
+  assert.equal(tool.hasAttribute("data-wf-head"), false);
+
+  tool.children[0]!.text = "Ran tool: bash";
+  tool.children[0]!.removeAttribute("data-motion");
+  tool.children[0]!.removeAttribute("class");
+  rerun();
+  assert.equal(reasoning.getAttribute("data-wf-label"), "Inspecting the timeline");
+
+  reasoning.children[0]!.text = "Thought for 2s";
+  reasoning.children[0]!.removeAttribute("data-motion");
+  reasoning.children[0]!.removeAttribute("class");
+  rerun();
+  assert.equal(reasoning.getAttribute("data-wf-label"), "Ran 1 tool. Reasoned.");
+  assert.equal(tool.hasAttribute("data-wf-hidden"), true);
+
+  click(reasoning);
+  assert.equal(reasoning.getAttribute("data-wf-head"), "expanded");
+  assert.equal(reasoning.getAttribute("aria-expanded"), "true");
+  assert.equal(tool.hasAttribute("data-wf-hidden"), false);
+  click(reasoning);
+  assert.equal(tool.hasAttribute("data-wf-hidden"), true);
+
+  stop!();
+  stop = null;
+  assertUntouched([message, reasoning, tool]);
+});
+
+test("digest counts exploration, commands, edits, research, plans, images, and reasoning", () => {
+  const rows = [
+    titledRow("thr_cur_digest:search:s_list", "Searched in src"),
+    titledRow("thr_cur_digest:file-read:f1", "Read src/a.ts"),
+    titledRow("thr_cur_digest:file-read:f2", "Read src/b.ts"),
+    titledRow("thr_cur_digest:search:s_query", "Searched for foo"),
+    titledRow("thr_cur_digest:command:c1", "Ran ls -la"),
+    titledRow("thr_cur_digest:tool:t1", "Ran tool: bash"),
+    titledRow("thr_cur_digest:tool:t2", "Ran tool: grep"),
+    titledRow("thr_cur_digest:file-edit:call1:src/a.ts:file-change:1", "Edited src/a.ts"),
+    titledRow("thr_cur_digest:file-change:2", "Edited src/b.ts"),
+    titledRow("thr_cur_digest:web-search:w1", "Ran web search: docs"),
+    titledRow("thr_cur_digest:web-fetch:wf1", "Fetched: https://example.com"),
+    titledRow("thr_cur_digest:delegation:d1", "Ran subagent"),
+    titledRow("thr_cur_digest:plan-steps:p1", "Updated plan"),
+    titledRow("thr_cur_digest:image-generation:ig1", "Generated image"),
+    titledRow("thr_cur_digest:image-view:iv1", "Viewed image"),
+    titledRow("thr_cur_digest:extension:e1", "Ran plugin step"),
+    titledRow("thr_cur_digest:op:reasoning:item:r1", "Thought for 2s"),
+  ];
+  timeline(rows);
+  start();
+  assert.equal(
+    rows[0]!.getAttribute("data-wf-label"),
+    "Explored 1 list, 2 files, 1 search. Ran 1 command, 2 tools. Edited 2 files. " +
+      "Researched 1 search query, 1 web page. Ran 1 subagent. Updated plan 1 time. " +
+      "Ran 1 plugin step. Generated 1 image. Viewed 1 image. Reasoned.",
+  );
+  assert.equal(rows[0]!.getAttribute("data-wf-head"), "collapsed");
+  for (const row of rows.slice(1)) assert.equal(row.hasAttribute("data-wf-hidden"), true);
+  stop!();
+  stop = null;
+  assertUntouched(rows);
+});
+
+test("digest parses a work-summary title sentence", () => {
+  const summary = titledRow(
+    "thr_cur_summary:t1:work-summary:thr_cur_summary:tool:c1",
+    "Explored 1 list, 2 files. Ran 10 tools. Reasoned.",
+  );
+  timeline([summary]);
+  start();
+  assert.equal(
+    summary.getAttribute("data-wf-label"),
+    "Explored 1 list, 2 files. Ran 10 tools. Reasoned.",
+  );
+  stop!();
+  stop = null;
+  assertUntouched([summary]);
+});
+
+test("a flow-windowed top-level list collapses its trailing current region", () => {
+  const done = titledRow("thr_cur_window:tool:call_0", "Ran tool: ls");
+  const pending = titledRow("thr_cur_window:tool:call_1", "Running tool: bash", "shine");
+  const spacer = windowSpacer();
+  const { items } = timeline([spacer, done, pending], { windowed: true });
+  start();
+  assert.equal(done.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(done.getAttribute("data-wf-label"), "Calling tools…");
+  assert.equal(pending.hasAttribute("data-wf-hidden"), true);
+  assert.equal(spacer.hasAttribute("data-wf-hidden"), false);
+  assert.deepEqual(spacer.style, {});
+  stop!();
+  stop = null;
+  assertUntouched([done, pending]);
+});
+
+test("a work run before a trailing assistant row still gets the single line", () => {
+  const read = titledRow("thr_after_msg:file-read:f1", "Read a.ts");
+  const tool = titledRow("thr_after_msg:tool:t1", "Ran tool: bash");
+  const message = titledRow("thr_after_msg:assistant:1", "Done. Changed the code.");
+  timeline([read, tool, message]);
+  start();
+  assert.equal(read.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(read.getAttribute("data-wf-label"), "Explored 1 file. Ran 1 tool.");
+  assert.equal(tool.hasAttribute("data-wf-hidden"), true);
+  assertUntouched([message]);
+  stop!();
+  stop = null;
+  assertUntouched([read, tool, message]);
+});
+
+test("a flow-windowed list with a trailing spacer leaves its mounted rows alone", () => {
+  const first = titledRow("thr_cur_scrolled:tool:call_0", "Ran tool: ls");
+  const second = titledRow("thr_cur_scrolled:tool:call_1", "Running tool: bash", "shine");
+  timeline([first, second, windowSpacer()], { windowed: true });
+  start();
+  assertUntouched([first, second]);
+  stop!();
+  stop = null;
+});
+
+test("interactive rows stay visible inside the current region", () => {
+  const command = titledRow("thr_cur_int:command:c1", "Running command: make", "shine");
+  const question = titledRow("thr_cur_int:question:q1", "Waiting for answer: Continue?", "shine");
+  const read = titledRow("thr_cur_int:file-read:f1", "Read a.ts");
+  timeline([command, question, read]);
+  start();
+  assert.equal(command.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(command.getAttribute("data-wf-label"), "Waiting for you…");
+  assert.equal(question.hasAttribute("data-wf-hidden"), false);
+  assert.equal(question.hasAttribute("data-wf-head"), false);
+  assert.equal(read.hasAttribute("data-wf-hidden"), true);
+
+  click(command);
+  assert.equal(read.hasAttribute("data-wf-hidden"), false);
+  assert.equal(question.hasAttribute("data-wf-hidden"), false);
+  click(command);
+  assert.equal(read.hasAttribute("data-wf-hidden"), true);
+
+  question.children[0]!.text = "Answered: Continue?";
+  question.children[0]!.removeAttribute("data-motion");
+  question.children[0]!.removeAttribute("class");
+  rerun();
+  assert.equal(command.getAttribute("data-wf-label"), "Calling tools…");
+
+  command.children[0]!.text = "Ran command: make";
+  command.children[0]!.removeAttribute("data-motion");
+  command.children[0]!.removeAttribute("class");
+  rerun();
+  assert.equal(command.getAttribute("data-wf-label"), "Explored 1 file. Ran 1 command.");
+  assert.equal(question.hasAttribute("data-wf-hidden"), false);
+  stop!();
+  stop = null;
+  assertUntouched([command, question, read]);
+});
+
+test("completed turn row gets the cached digest and keeps its own toggle", () => {
+  const summary = liveSummary(
+    "thr_cur_turn:t1:work-summary:thr_cur_turn:tool:c1",
+    "Running 1 tool",
+  );
+  const { items } = timeline([summary.owner]);
+  start();
+  assert.equal(summary.owner.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(summary.owner.getAttribute("data-wf-label"), "Calling tools…");
+
+  items.children = [];
+  const turn = completedTurn("thr_cur_turn:t1:turn", "Worked for 2m 13s");
+  items.append(turn.el);
+  rerun();
+  assert.equal(turn.el.getAttribute("data-wf-label"), "Ran 1 tool.");
+  assert.equal(turn.el.getAttribute("data-wf-turn-digest"), "1");
+  assert.equal(turn.button.getAttribute("data-wf-turn-label"), "Ran 1 tool.");
+  assert.equal(turn.label.getAttribute("data-wf-turn-original"), "");
+  assert.equal(turn.el.hasAttribute("data-wf-head"), false);
+  assert.equal(turn.el.hasAttribute("role"), false);
+  assert.equal(turn.el.hasAttribute("tabindex"), false);
+  assert.equal(turn.el.hasAttribute("aria-expanded"), false);
+  assert.equal(turn.button.getAttribute("aria-expanded"), "false");
+
+  let prevented = false;
+  let stopped = false;
+  listeners.get("click")!({
+    target: turn.button,
+    preventDefault() {
+      prevented = true;
+    },
+    stopPropagation() {
+      stopped = true;
+    },
+  });
+  assert.equal(prevented, false);
+  assert.equal(stopped, false);
+  turn.button.click();
+  assert.equal(turn.button.getAttribute("aria-expanded"), "true");
+
+  items.children = [];
+  const replacement = completedTurn("thr_cur_turn:t1:turn", "Worked for 2m 13s");
+  items.append(replacement.el);
+  rerun();
+  assert.equal(replacement.el.getAttribute("data-wf-label"), "Ran 1 tool.");
+  assert.equal(replacement.button.getAttribute("data-wf-turn-label"), "Ran 1 tool.");
+
+  stop!();
+  stop = null;
+  for (const el of [turn.el, replacement.el]) {
+    assert.equal(el.hasAttribute("data-wf-turn-digest"), false);
+    assert.equal(el.hasAttribute("data-wf-turn-label"), false);
+    assert.equal(el.hasAttribute("data-wf-label"), false);
+  }
+  for (const button of [turn.button, replacement.button]) {
+    assert.equal(button.hasAttribute("data-wf-turn-label"), false);
+    assert.equal(button.hasAttribute("data-wf-label"), false);
+    assert.equal(button.hasAttribute("data-wf-head"), false);
+  }
+  for (const label of [turn.label, replacement.label]) {
+    assert.equal(label.hasAttribute("data-wf-turn-original"), false);
+  }
+  assert.equal(turn.button.getAttribute("aria-expanded"), "true");
+  assert.equal(replacement.button.getAttribute("aria-expanded"), "false");
+});
+
+test("completed turn row falls back to a live region digest without a summary id", () => {
+  const live = titledRow("thr_cur_fallback:tool:call_1", "Running tool: bash", "shine");
+  const { items } = timeline([live]);
+  start();
+  items.children = [];
+  const turn = completedTurn("thr_cur_fallback:t9:turn", "Worked for 3s");
+  items.append(turn.el);
+  rerun();
+  assert.equal(turn.el.getAttribute("data-wf-label"), "Ran 1 tool.");
+  assert.equal(turn.button.getAttribute("data-wf-turn-label"), "Ran 1 tool.");
+  stop!();
+  stop = null;
+});
+
+test("the working indicator supplies a short status and falls back to Working", () => {
+  const row1 = titledRow("thr_cur_indicator:file-read:f1", "Read a.ts");
+  const { list } = timeline([row1]);
+  body.children = body.children.filter((child) => child !== list);
+  const timelineContainer = new FakeElement();
+  const flowWrap = new FakeElement();
+  flowWrap.append(list);
+  timelineContainer.append(flowWrap);
+  body.append(timelineContainer);
+  const indicator = new FakeElement("SPAN");
+  indicator.setAttribute("data-motion", "shine");
+  indicator.text = "Previewing the diff";
+  timelineContainer.append(indicator);
+  const outside = new FakeElement("SPAN");
+  outside.setAttribute("data-motion", "shine");
+  outside.text = "Other pane running";
+  body.append(outside);
+  start();
+  assert.equal(row1.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(row1.getAttribute("data-wf-label"), "Previewing the diff");
+  indicator.text = "Working...";
+  rerun();
+  assert.equal(row1.getAttribute("data-wf-label"), "Working…");
+  indicator.setAttribute("data-motion", "quiet");
+  rerun();
+  assert.equal(row1.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(row1.getAttribute("data-wf-label"), "Explored 1 file.");
+  stop!();
+  stop = null;
+  assertUntouched([row1]);
+});
+
+test("completed turn digests are written to browser storage", () => {
+  const store = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: fakeStorage });
+  try {
+    const summary = liveSummary(
+      "thr_cur_storage:t1:work-summary:thr_cur_storage:tool:c1",
+      "Running 1 tool",
+    );
+    timeline([summary.owner]);
+    start();
+    const raw = [...store.values()].join("\n");
+    assert.ok(raw.includes("thr_cur_storage:t1"));
+    assert.ok(raw.includes("Ran 1 tool."));
+    stop!();
+    stop = null;
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
+
+async function settle() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  flush();
+}
+
+async function wait(ms: number) {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+  flush();
+}
+
+test("server trailing state supplies the live label and keeps interactive rows visible", async () => {
+  const read = titledRow("thr_srv_live:file-read:f1", "Read a.ts");
+  const tool = titledRow("thr_srv_live:tool:t1", "Running tool: bash", "shine");
+  const question = titledRow("thr_srv_live:question:q1", "Waiting for answer: Continue?");
+  const calls: { url: string; init: { signal: AbortSignal; credentials: string } }[] = [];
+  const fetcher = async (url: string, init: { signal: AbortSignal; credentials: "same-origin" }) => {
+    calls.push({ url, init });
+    return {
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: {
+          rowIds: [
+            "thr_srv_live:file-read:f1",
+            "thr_srv_live:tool:t1",
+            "thr_srv_live:question:q1",
+          ],
+          live: true,
+          label: "Waiting for you…",
+          digest: "Explored 1 file. Ran 1 tool.",
+        },
+      }),
+    };
+  };
+  timeline([read, tool, question]);
+  start({ fetchState: fetcher, pollIntervalMs: 1000 });
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, "/api/v1/plugins/working-fold/http/state?threadId=thr_srv_live");
+  assert.equal(calls[0]!.init.credentials, "same-origin");
+  assert.equal(calls[0]!.init.signal.aborted, false);
+  assert.equal(read.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(read.getAttribute("data-wf-label"), "Waiting for you…");
+  assert.equal(tool.hasAttribute("data-wf-hidden"), true);
+  assert.equal(question.hasAttribute("data-wf-hidden"), false);
+  assert.equal(question.hasAttribute("data-wf-head"), false);
+  stop!();
+  stop = null;
+  assertUntouched([read, tool, question]);
+});
+
+test("server trailing digest overrides the DOM fallback when not live", async () => {
+  const read = titledRow("thr_srv_digest:file-read:f1", "Read a.ts");
+  const tool = titledRow("thr_srv_digest:tool:t1", "Ran tool: bash", "shine");
+  const fetcher = async () => ({
+    ok: true,
+    json: async () => ({
+      turns: {},
+      trailing: {
+        rowIds: ["thr_srv_digest:file-read:f1", "thr_srv_digest:tool:t1"],
+        live: false,
+        label: "Server final digest.",
+        digest: "Server final digest.",
+      },
+    }),
+  });
+  timeline([read, tool]);
+  start({ fetchState: fetcher });
+  await settle();
+  assert.equal(read.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(read.getAttribute("data-wf-label"), "Server final digest.");
+  assert.equal(tool.hasAttribute("data-wf-hidden"), true);
+  stop!();
+  stop = null;
+});
+
+test("server turn digests override cache, populate unseen turns, and keep BB labels when absent", async () => {
+  const store = new Map<string, string>([
+    [
+      "working-fold:turn-digests:v1",
+      JSON.stringify({
+        "thr_srv_turn:t1": "Cached digest.",
+        "thr_srv_turn:t3": "Cached but server has none.",
+      }),
+    ],
+  ]);
+  const fakeStorage = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: fakeStorage });
+  try {
+    const turn1 = completedTurn("thr_srv_turn:t1:turn", "Worked for 10s");
+    const turn2 = completedTurn("thr_srv_turn:t2:turn", "Worked for 20s");
+    const turn3 = completedTurn("thr_srv_turn:t3:turn", "Worked for 30s");
+    const fetcher = async () => ({
+      ok: true,
+      json: async () => ({
+        turns: {
+          "thr_srv_turn:t1:turn": "Server digest one.",
+          "thr_srv_turn:t2:turn": "Server digest two.",
+        },
+        trailing: { rowIds: [], live: false, label: "", digest: "" },
+      }),
+    });
+    timeline([turn1.el, turn2.el, turn3.el]);
+    start({ fetchState: fetcher });
+    assert.equal(turn1.el.getAttribute("data-wf-label"), "Cached digest.");
+    await settle();
+    assert.equal(turn1.el.getAttribute("data-wf-label"), "Server digest one.");
+    assert.equal(turn1.button.getAttribute("data-wf-turn-label"), "Server digest one.");
+    assert.equal(turn2.el.getAttribute("data-wf-label"), "Server digest two.");
+    assert.equal(turn2.label.getAttribute("data-wf-turn-original"), "");
+    assert.equal(turn3.el.hasAttribute("data-wf-turn-digest"), false);
+    assert.equal(turn3.el.hasAttribute("data-wf-label"), false);
+    assert.equal(turn3.button.hasAttribute("data-wf-turn-label"), false);
+    assert.equal(turn3.label.hasAttribute("data-wf-turn-original"), false);
+    stop!();
+    stop = null;
+    for (const turn of [turn1, turn2, turn3]) {
+      assert.equal(turn.el.hasAttribute("data-wf-turn-digest"), false);
+      assert.equal(turn.el.hasAttribute("data-wf-label"), false);
+      assert.equal(turn.button.hasAttribute("data-wf-turn-label"), false);
+      assert.equal(turn.label.hasAttribute("data-wf-turn-original"), false);
+    }
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+});
+
+test("state fetch failure keeps the DOM fallback and stopping aborts a pending fetch", async () => {
+  const live = titledRow("thr_srv_offline:tool:t1", "Running tool: bash", "shine");
+  timeline([live]);
+  start({ fetchState: async () => Promise.reject(new Error("offline")) });
+  await settle();
+  assert.equal(live.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(live.getAttribute("data-wf-label"), "Calling tools…");
+  stop!();
+  stop = null;
+
+  body = new FakeElement();
+  let aborted = false;
+  let pendingSignal = null as AbortSignal | null;
+  const pendingFetcher = async (_url: string, init: { signal: AbortSignal }) => {
+    pendingSignal = init.signal;
+    return await new Promise<never>((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => {
+        aborted = true;
+        reject(new Error("aborted"));
+      });
+    });
+  };
+  const row1 = titledRow("thr_srv_abort:tool:t1", "Running tool: bash", "shine");
+  timeline([row1]);
+  start({ fetchState: pendingFetcher, pollIntervalMs: 100 });
+  assert.ok(pendingSignal);
+  stop!();
+  stop = null;
+  assert.equal(aborted, true);
+  assert.equal(pendingSignal!.aborted, true);
+});
+
+test("DOM signature changes trigger a throttled live refresh", async () => {
+  const calls: string[] = [];
+  const fetcher = async (url: string) => {
+    calls.push(url);
+    const n = calls.length;
+    return {
+      ok: true,
+      json: async () => ({
+        turns: {},
+        trailing: {
+          rowIds: ["thr_srv_sig:tool:t1"],
+          live: true,
+          label: `Server live ${n}`,
+          digest: "Ran 1 tool.",
+        },
+      }),
+    };
+  };
+  const first = titledRow("thr_srv_sig:tool:t1", "Running tool: bash", "shine");
+  const { items } = timeline([first]);
+  start({ fetchState: fetcher, pollIntervalMs: 15 });
+  await settle();
+  assert.equal(calls.length, 1);
+  assert.equal(first.getAttribute("data-wf-label"), "Server live 1");
+
+  const second = titledRow("thr_srv_sig:tool:t2", "Running tool: less", "shine");
+  items.append(second);
+  rerun();
+  await wait(40);
+  assert.ok(calls.length >= 2, `expected a refresh after the row signature changed, got ${calls.length}`);
+  assert.match(first.getAttribute("data-wf-label") ?? "", /^Server live \d+$/);
+  stop!();
+  stop = null;
 });

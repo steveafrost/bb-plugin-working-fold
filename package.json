@@ -13,7 +13,7 @@
   },
   "bb": {
     "name": "Working Fold",
-    "description": "Fold long runs of live tool calls into one expandable row, keeping the newest step visible while an agent works.",
+    "description": "Show the current turn as one live status line and finished digest, and fold long runs of activity into one expandable row.",
     "branding": { "icon": "ListEnd" },
     "server": "./server.ts",
     "app": "./app.tsx",
@@ -34,5 +34,5 @@
     "typescript": "^5.7.0"
   },
   "license": "MIT",
-  "scripts": { "build": "bb plugin build", "typecheck": "tsc --noEmit", "test": "node --test fold.test.ts" }
+  "scripts": { "build": "bb plugin build", "typecheck": "tsc --noEmit", "test": "node --test *.test.ts" }
 }

@@ -53,3 +53,23 @@
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+
+/* Completed turn row: replace BB's title with the digest sentence inside its
+   own header button, leaving BB's toggle click/keyboard handling. */
+[data-wf-turn-original] {
+  display: none !important;
+}
+
+[data-wf-turn-label]::before {
+  content: attr(data-wf-turn-label);
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 14px;
+  line-height: 1.6;
+  color: inherit;
+  vertical-align: middle;
+}
