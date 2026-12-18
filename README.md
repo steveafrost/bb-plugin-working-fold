@@ -15,10 +15,10 @@ take effect without a reload.
 | `hideThinking` | `false` | Hide Thought rows only in non-windowed top-level lists and non-windowed live bundles. Hidden rows do not count toward folds or split a run. |
 
 At `keepLast: 0`, Working Fold uses BB’s native toggle to collapse each
-qualifying live bundle once per row ID. BB 0.51 windows bundle lists at 20
-items, so Working Fold also uses native collapse for windowed live bundles
-when `keepLast` is positive. With `hideThinking` on, only mounted non-Thought
-activity counts toward `minRun` in a windowed bundle.
+qualifying live bundle once per row ID. BB 0.51 and 0.52 can window a bundle
+at 20 items. For windowed live bundles, Working Fold uses the native toggle
+even when `keepLast` is positive. With `hideThinking` on, only mounted
+non-Thought activity counts toward `minRun` in a windowed bundle.
 
 If you reopen a bundle, Working Fold does not collapse it again. A pause and
 resume does not reset this choice. Switching to `keepLast: 0` resets native

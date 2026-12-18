@@ -52,7 +52,7 @@ export function setFoldConfig(values: Record<string, unknown>): void {
   for (const listener of configListeners) listener(next);
 }
 
-// BB 0.51 uses the same work-summary ID and bundle list for both kinds.
+// BB 0.51 and 0.52 use the same work-summary ID and bundle list for both kinds.
 // Its own header button distinguishes a closed step (summary tone) from the
 // latest live bundle (shimmer). Inspect only this row's header, not its body.
 function summaryHeader(row: HTMLElement): HTMLButtonElement | null {
@@ -63,8 +63,13 @@ function summaryHeader(row: HTMLElement): HTMLButtonElement | null {
 }
 
 function isLiveBundle(row: HTMLElement): boolean {
-  return WORK_SUMMARY.test(row.dataset.timelineRowId ?? "") &&
-    !!summaryHeader(row)?.querySelector(".animate-shine");
+  if (!WORK_SUMMARY.test(row.dataset.timelineRowId ?? "")) return false;
+  const button = summaryHeader(row);
+  if (!button || button.classList.contains("text-subtle-foreground")) return false;
+  // BB 0.52 marks the live title even when CSS suppresses motion. BB 0.51
+  // uses animate-shine. Ignore markers owned by nested controls or rows.
+  const shine = button.querySelector('[data-motion="shine"], .bb-motion-shine, .animate-shine');
+  return shine?.closest("button") === button && shine.closest(ROW) === row;
 }
 
 function isThinkingRow(row: HTMLElement): boolean {
@@ -340,7 +345,7 @@ export function startFold(signal: AbortSignal): () => void {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: [ROW_ID, WINDOWED, WINDOW_SPACER, "style", "class", "aria-expanded"],
+    attributeFilter: [ROW_ID, WINDOWED, WINDOW_SPACER, "style", "class", "data-motion", "aria-expanded"],
   });
   document.addEventListener("click", onClick, { capture: true, signal });
   document.addEventListener("keydown", onKeyDown, { capture: true, signal });

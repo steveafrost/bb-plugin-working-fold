@@ -1,6 +1,6 @@
 // Regression tests for the fold logic, run with `npm test` (Node 24+, which
 // strips the types). They use a small stand-in DOM that implements only what
-// fold.ts touches, shaped like the timeline bb 0.51 renders.
+// fold.ts touches, shaped like the timelines BB 0.51 and 0.52 render.
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test } from "node:test";
 
@@ -278,9 +278,8 @@ test("long windowed list with every row mounted and no spacer: nothing is folded
   assertUntouched(rows);
 });
 
-// In BB 0.51 the parent ID, button expansion, and nested list are the same
-// for both summary kinds. Only the host's header presentation differs.
-function bundle(children: FakeElement[], { windowed = false, live = true } = {}) {
+// Both summary kinds share the same ID, expansion state and nested list.
+function bundle(children: FakeElement[], { windowed = false, live = true, motion = false } = {}) {
   const owner = row(`thr_1:t1:work-summary:${children[0]?.dataset.timelineRowId}`);
   const card = new FakeElement();
   const header = new FakeElement();
@@ -288,8 +287,20 @@ function bundle(children: FakeElement[], { windowed = false, live = true } = {})
   const button = new FakeButton();
   const title = new FakeElement("SPAN");
   button.setAttribute("aria-expanded", "true");
-  (live ? title : button).setAttribute("class", live ? "animate-shine" : "text-subtle-foreground");
-  button.append(title);
+  button.setAttribute("class", live ? "group/toggle text-foreground" : "group/toggle text-subtle-foreground");
+  if (live && motion) {
+    title.setAttribute("class", "shrink-0 whitespace-pre bb-motion-shine");
+    title.setAttribute("data-motion", "shine");
+  } else if (live) {
+    title.setAttribute("class", "animate-shine");
+  }
+  const segments = new FakeElement("SPAN");
+  segments.append(title);
+  const summaryContent = new FakeElement("SPAN");
+  summaryContent.append(segments);
+  const label = new FakeElement("SPAN");
+  label.append(summaryContent);
+  button.append(label, new FakeElement("SVG"));
   header.append(button);
   const content = new FakeElement();
   const list = new FakeElement();
@@ -470,6 +481,93 @@ function configure(values: Record<string, unknown> = {}) {
   setFoldConfig(values);
   flush();
 }
+
+const liveSettings = { minRun: 2, keepLast: 1, hideThinking: true };
+
+test("BB 0.52 folds two tools inside the live bundle, not the bundle with adjacent rows", () => {
+  const first = row("thr_1:tool:call_1");
+  const latest = row("thr_1:tool:call_2");
+  const { owner, title } = bundle([first, latest], { motion: true });
+  // BB suppresses the animation with CSS for reduced motion and offscreen rows.
+  title.setAttribute("data-motion-offscreen", "");
+  configure(liveSettings);
+  start();
+  assertUntouched([owner, latest]);
+  assert.equal(first.getAttribute("data-wf-label"), "1 earlier step");
+  click(first);
+  assert.equal(first.getAttribute("data-wf-head"), "expanded");
+});
+
+test("BB 0.52 follows in-place motion changes and restores a completed step", () => {
+  const first = row("thr_1:op:reasoning:kind:reasoning|turn:t1|parent:root|item:r1");
+  const tools = [row("thr_1:file-read:call_1"), row("thr_1:search:call_2"), activity("call_3")];
+  const { owner, title, button } = bundle([first, ...tools], { motion: true, windowed: true });
+  title.removeAttribute("class");
+  title.setAttribute("data-motion", "pulse");
+  configure(liveSettings);
+  start();
+  assertUntouched([owner, first, ...tools]);
+  assert.ok(observed?.attributeFilter?.includes("data-motion"));
+  title.setAttribute("data-motion", "shine");
+  onMutation();
+  onMutation();
+  assert.equal(frames.size, 1);
+  flush();
+  assertUntouched([owner]);
+  assert.equal(first.hasAttribute(THOUGHT_HIDDEN), true);
+  assert.deepEqual(state(tools), ["collapsed", "hidden", "shown"]);
+  assert.equal(tools[0]!.getAttribute("data-wf-label"), "2 earlier steps");
+  title.removeAttribute("data-motion");
+  rerun();
+  assertUntouched([first, ...tools]);
+  title.setAttribute("class", "bb-motion-shine");
+  rerun();
+  assert.equal(first.hasAttribute(THOUGHT_HIDDEN), true);
+  button.setAttribute("class", "group/toggle text-subtle-foreground");
+  rerun();
+  assertUntouched([owner, first, ...tools]);
+});
+
+test("BB 0.52 ignores shine in a nested header or body, even in zero mode", () => {
+  const rows = [thought(1), activity(2), activity(3)];
+  const { button, content, title } = bundle(rows);
+  title.removeAttribute("class");
+  const nested = new FakeButton();
+  const shine = new FakeElement("SPAN");
+  shine.setAttribute("data-motion", "shine");
+  nested.append(shine);
+  const bodyShine = new FakeElement("SPAN");
+  bodyShine.setAttribute("class", "bb-motion-shine");
+  content.append(bodyShine);
+  button.children[0]!.append(nested);
+  configure({ ...liveSettings, keepLast: 0 });
+  start();
+  assert.equal(button.clicks, 0);
+  assertUntouched(rows);
+});
+
+test("BB 0.52 restores inner rows at 20 windowed items and respects a manual reopen", () => {
+  const first = row("thr_1:op:reasoning:kind:reasoning|turn:t1|parent:root|item:r1");
+  const change = (i: number) => row(`thr_1:file-edit:call_${i}:src/foo.ts:file-change:0`);
+  const rows = Array.from({ length: 18 }, (_, i) => change(i));
+  const { button, items, title } = bundle([first, ...rows], { motion: true });
+  configure(liveSettings);
+  start();
+  const before = [first.hasAttribute(THOUGHT_HIDDEN), rows[0]!.getAttribute("data-wf-label")];
+  const latest = change(18);
+  items.append(latest);
+  items.setAttribute("data-timeline-virtual-spacer", "");
+  rerun();
+  assert.equal(button.clicks, 1);
+  assert.equal(button.getAttribute("aria-expanded"), "false");
+  assert.deepEqual(before, [true, "17 earlier steps"]);
+  assertUntouched([first, ...rows, latest]);
+  button.click(title);
+  rerun();
+  assert.equal(button.clicks, 2);
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  assertUntouched([first, ...rows, latest]);
+});
 
 test("settings normalize integers, clamp both bounds, and fall back to defaults", () => {
   const rows = Array.from({ length: 20 }, (_, i) => activity(i));
