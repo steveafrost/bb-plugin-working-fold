@@ -1,12 +1,19 @@
 {
   "name": "bb-plugin-working-fold",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "type": "module",
   "engines": {
     "bb": ">=0.51",
     "bbPluginSdk": ">=0.6.216"
   },
-  "keywords": ["bb-plugin", "timeline", "tool-calls", "folding", "collapse", "reasoning"],
+  "keywords": [
+    "bb-plugin",
+    "timeline",
+    "tool-calls",
+    "folding",
+    "collapse",
+    "reasoning"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/steveafrost/bb-plugin-working-fold.git"
@@ -14,14 +21,19 @@
   "bb": {
     "name": "Working Fold",
     "description": "Show the current turn as one live status line and finished digest, and fold long runs of activity into one expandable row.",
-    "branding": { "icon": "ListEnd" },
+    "branding": {
+      "icon": "ListEnd"
+    },
     "server": "./server.ts",
     "app": "./app.tsx",
     "skills": []
   },
   "bbMarketplace": {
     "category": "thread-content",
-    "screenshots": ["./screenshots/folded-timeline.png", "./screenshots/settings.png"]
+    "screenshots": [
+      "./screenshots/folded-timeline.png",
+      "./screenshots/settings.png"
+    ]
   },
   "dependencies": {
     "zod": "^4.6.1"
@@ -34,5 +46,9 @@
     "typescript": "^5.7.0"
   },
   "license": "MIT",
-  "scripts": { "build": "bb plugin build", "typecheck": "tsc --noEmit", "test": "node --test *.test.ts" }
+  "scripts": {
+    "build": "bb plugin build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test *.test.ts"
+  }
 }
