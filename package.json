@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-working-fold",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "type": "module",
   "engines": {
     "bb": ">=0.51",
@@ -31,8 +31,10 @@
   "bbMarketplace": {
     "category": "thread-content",
     "screenshots": [
-      "./screenshots/folded-timeline.png",
-      "./screenshots/settings.png"
+      "./screenshots/after-live.png",
+      "./screenshots/before-live.png",
+      "./screenshots/after-digest.png",
+      "./screenshots/before-digest.png"
     ]
   },
   "dependencies": {
