@@ -1148,6 +1148,52 @@ test("a work run before a trailing assistant row still gets the single line", ()
   assertUntouched([read, tool, message]);
 });
 
+test("a transient trailing spacer keeps an existing live fold in place", () => {
+  const rows = [
+    titledRow("thr_spacer_live:tool:t1", "Running tool: bash", "shine"),
+    titledRow("thr_spacer_live:tool:t2", "Running tool: cat", "shine"),
+    titledRow("thr_spacer_live:tool:t3", "Running tool: grep", "shine"),
+  ];
+  const { items } = timeline(rows, { windowed: true });
+  start();
+  assert.equal(rows[0]!.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "Running tool: grep");
+  assert.equal(rows[1]!.hasAttribute("data-wf-hidden"), true);
+
+  const spacer = windowSpacer();
+  items.append(spacer);
+  assert.equal(
+    mutation([{ type: "childList", target: items, addedNodes: [spacer], removedNodes: [] }]),
+    true,
+  );
+  flush();
+  assert.equal(rows[0]!.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "Running tool: grep");
+  assert.equal(rows[1]!.hasAttribute("data-wf-hidden"), true);
+  assert.equal(rows[2]!.hasAttribute("data-wf-hidden"), true);
+
+  rows[2]!.children[0]!.text = "Running tool: sed";
+  assert.equal(
+    mutation([{ type: "characterData", target: rows[2]!.children[0]! }]),
+    true,
+  );
+  flush();
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "Running tool: grep");
+  assert.equal(rows[1]!.hasAttribute("data-wf-hidden"), true);
+
+  items.children = items.children.filter((child) => child !== spacer);
+  const next = titledRow("thr_spacer_live:tool:t4", "Running tool: head", "shine");
+  items.append(next);
+  rerun();
+  assert.equal(rows[0]!.getAttribute("data-wf-head"), "collapsed");
+  assert.equal(rows[0]!.getAttribute("data-wf-label"), "Running tool: head");
+  assert.equal(rows[1]!.hasAttribute("data-wf-hidden"), true);
+  assert.equal(next.hasAttribute("data-wf-hidden"), true);
+  stop!();
+  stop = null;
+  assertUntouched(rows);
+});
+
 test("a flow-windowed list with a trailing spacer leaves its mounted rows alone", () => {
   const first = titledRow("thr_cur_scrolled:tool:call_0", "Ran tool: ls");
   const second = titledRow("thr_cur_scrolled:tool:call_1", "Running tool: bash", "shine");

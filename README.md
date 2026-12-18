@@ -46,7 +46,9 @@ row IDs in a `turnIds=` query parameter. The route resolves them from older
 timeline pages up to a cap, caches found digests per thread, and keeps the normal
 one-call latest-page path when no older IDs are needed.
 
-The live status and digest also work in flow-windowed top-level lists. Generic
+The live status and digest also work in flow-windowed top-level lists. If BB’s
+windowed list briefly adds a trailing spacer while it mounts a new row, an
+existing live fold stays in place and hidden rows do not flash back. Generic
 “N earlier steps” folding still leaves flow-windowed runs untouched.
 
 ## Settings

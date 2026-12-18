@@ -222,6 +222,21 @@ function rowContainers(list: Element): Element[] {
   return [list, ...[...list.children].filter((el) => el.hasAttribute(ITEMS))];
 }
 
+// A trailing window spacer means newer rows are not mounted yet. It appears
+// briefly while BB's windowed list catches up with a new live row.
+function listHasTrailingSpacer(list: Element): boolean {
+  let trailing = false;
+  for (const container of rowContainers(list)) {
+    for (const child of Array.from(container.children)) {
+      if (child.hasAttribute(ITEMS)) continue;
+      if (isRow(child)) trailing = false;
+      else if (child.hasAttribute(WINDOW_SPACER)) trailing = true;
+      else if (child.hasAttribute(SCROLL_LANDMARK)) trailing = false;
+    }
+  }
+  return trailing;
+}
+
 function countBundleActivity(containers: Element[], hideThinking: boolean, flowWindowed: boolean): number {
   let count = 0;
   let hasSpacer = false;
@@ -1203,6 +1218,7 @@ export function startFold(
   let frame: number | null = null;
   let disposed = false;
   let gapsDirty = false;
+  const foldedRegionLists = new Set<Element>();
   let layoutDirty = false;
   let contractReady = false;
   let contractDiagnosticLogged = false;
@@ -1483,6 +1499,12 @@ export function startFold(
       }
       contractReady = true;
     }
+    // While BB's windowed list is catching up, its trailing spacer makes the
+    // mounted tail incomplete. Keep an existing live fold instead of clearing
+    // it and flashing every hidden row back into the timeline.
+    for (const list of Array.from(document.querySelectorAll(TOP_LEVEL_LIST))) {
+      if (foldedRegionLists.has(list) && listHasTrailingSpacer(list)) return;
+    }
     const next = new Set<HTMLElement>();
     const nextThoughts = new Set<HTMLElement>();
     const nextHiddenIndicators = new Set<HTMLElement>();
@@ -1598,6 +1620,7 @@ export function startFold(
           }
         }
         if (outcome.shouldHandle && analysis.head) {
+          foldedRegionLists.add(list);
           regionTopRowsByList.set(list, new Set(lastRun));
           for (const row of outcome.allRows) regionAllRows.add(row);
           if (outcome.live && outcome.indicator) nextHiddenIndicators.add(outcome.indicator);
@@ -1631,7 +1654,11 @@ export function startFold(
               else setAttr(row, HIDDEN, "");
             }
           }
+        } else {
+          foldedRegionLists.delete(list);
         }
+      } else {
+        foldedRegionLists.delete(list);
       }
       if (threadId && signature) {
         visibleThreads.set(threadId, { signature, domLive, turnIds: visibleTurnIds });
@@ -1887,6 +1914,7 @@ export function startFold(
     observedLiveThreads.clear();
     expanded.clear();
     handledBundles.clear();
+    foldedRegionLists.clear();
     for (const el of shifted) el.style.translate = "";
     for (const el of containers) el.style.marginBottom = "";
     shifted.clear();
